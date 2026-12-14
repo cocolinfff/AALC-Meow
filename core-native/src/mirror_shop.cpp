@@ -424,22 +424,37 @@ struct MirrorShopController::Impl {
     std::vector<Mark> buy_marks;
 
     // Fuse.
+    //
+    // Upstream `in_shop.py:875-920` (`enter_fuse`) runs one loop that, in this
+    // exact order, (1) clicks `keyword_<archetype>`, (2) clicks
+    // `fuse_gift_confirm_assets` *only right after that keyword click*, (3)
+    // clicks `fuse_to_select_keyword_assets` to open the picker and (4) clicks
+    // `fuse_gift_assets` to enter the panel from the shop shelf.
+    //
+    // The confirm step is deliberately gated on a keyword tap: the ✓ button is
+    // drawn (greyed) as soon as the keyword picker exists, so probing it first
+    // used to skip keyword selection entirely, leave the fusion unset, and let
+    // the cycle time out / auto-exit (bug #1).
     enum class FusePhase {
         Open = 0,
         Keyword,
         PickGifts,
         PressFuse,
-        ConfirmKeyword,
-        ConfirmGift,
+        ConfirmFuse,  ///< post-fuse preview dialog (`enhance_and_fuse_and_sell_confirm_assets`)
         ExitPanel,
     };
     FusePhase fuse_phase = FusePhase::Open;
     int fuse_cycles = 0;  ///< successful fusion cycles (max 3)
     int fuse_tries = 0;   ///< every cycle attempt, success or timeout (max 4)
     int fuse_picks = 0;
-    bool fuse_keyword_selected = false;
+    /// True after we tapped `keyword_<archetype>` and are waiting for the ✓
+    /// (`fuse_gift_confirm_assets`). The ✓ is only accepted while this is set.
+    bool fuse_keyword_tapped = false;
+    /// Keyword re-taps while the picker is open but the ✓ has not rendered.
+    int fuse_keyword_taps = 0;
     /// True once `fusePanelOpen()` proved we really are inside the panel (not
-    /// merely on the shop shelf). Gates the "already selected" shortcut.
+    /// merely on the shop shelf). Also keeps the visit alive while a dialog
+    /// hides every shop anchor.
     bool fuse_entered_panel = false;
     int fuse_open_taps = 0;
     int fuse_exit_taps = 0;
@@ -535,6 +550,10 @@ struct MirrorShopController::Impl {
         if (find(kFuseToSelectKeyword)) return true;
         if (find(kFuseGiftConfirm)) return true;
         if (find(kFuseEgoGift)) return true;
+        if (find(kFuseNinety)) return true;
+        // Post-fuse preview dialog (`enhance_and_fuse_and_sell_confirm_assets`)
+        // can cover `shop_coins_assets` and every shelf anchor.
+        if (find(kSellConfirm)) return true;
         if (find(kSkillConfirm)) return true;
         return false;
     }
@@ -1164,33 +1183,56 @@ struct MirrorShopController::Impl {
     /// dividers, which previously made the FSM believe the panel was open and
     /// skip `FusePhase::Open` entirely.
     bool fusePanelOpen() {
+        // `kSellConfirm` is the post-fuse preview ✓; keeping it here makes a
+        // timed-out cycle dismiss the dialog instead of leaving it on screen.
         return find(kFuseToSelectKeyword) || find(kFuseGiftConfirm) ||
-               find(kFuseNinety) || find(kFuseEgoGift);
+               find(kFuseNinety) || find(kFuseEgoGift) ||
+               find(kSellConfirm);
     }
 
     /// Taps one gift inside the open fusion panel: the archetype's formula
-    /// results first, then discardables. Never `fuse_label` — it matches the
-    /// shelf's vertical dividers, not a gift row.
+    /// results first, then discardables. `findAll` mirrors upstream's
+    /// `image_with_multiple_targets` (`in_shop.py:564-582`): three copies of the
+    /// *same* gift must all be selectable, which a single-best `find` could not
+    /// do (it re-tapped one tile and the cycle timed out). Never `fuse_label` —
+    /// it matches the shelf's vertical dividers, not a gift row.
     std::optional<ShopAction> fusePickAction() {
         const int archetype = team != nullptr ? team->archetype : 0;
+
+        const auto pickFrom = [this](const std::string& id,
+                                     std::string message)
+            -> std::optional<ShopAction> {
+            std::vector<AnchorMatch> hits = findAll(id, 0.80f);
+            // Upstream `processing_coordinates` sorts top-to-bottom, then
+            // left-to-right (a 40 px row bucket at 720p).
+            std::sort(hits.begin(), hits.end(),
+                      [](const AnchorMatch& a, const AnchorMatch& b) {
+                          const int a_row = tapY(a) / 40;
+                          const int b_row = tapY(b) / 40;
+                          if (a_row != b_row) return a_row < b_row;
+                          return tapX(a) < tapX(b);
+                      });
+            for (const AnchorMatch& gift : hits) {
+                if (nearMark(fuse_marks, id, tapX(gift), tapY(gift))) continue;
+                noteMark(fuse_marks, id, tapX(gift), tapY(gift));
+                ++fuse_picks;
+                return tap(kStateFuse, id, tapX(gift), tapY(gift),
+                           std::move(message));
+            }
+            return std::nullopt;
+        };
+
         for (const std::string& path : rules.fusion_result) {
             if (!fusionResultMatches(path, archetype)) continue;
-            AnchorMatch gift;
-            if (!find(path, &gift)) continue;
-            if (nearMark(fuse_marks, path, tapX(gift), tapY(gift))) continue;
-            noteMark(fuse_marks, path, tapX(gift), tapY(gift));
-            ++fuse_picks;
-            return tap(kStateFuse, path, tapX(gift), tapY(gift),
-                       "pick a formula gift for fusion");
+            if (auto action = pickFrom(path, "pick a formula gift for fusion")) {
+                return action;
+            }
         }
         for (const std::string& id : rules.must_be_abandoned) {
-            AnchorMatch gift;
-            if (!find(id, &gift)) continue;
-            if (nearMark(fuse_marks, id, tapX(gift), tapY(gift))) continue;
-            noteMark(fuse_marks, id, tapX(gift), tapY(gift));
-            ++fuse_picks;
-            return tap(kStateFuse, id, tapX(gift), tapY(gift),
-                       "pick a discardable gift for fusion");
+            if (auto action =
+                    pickFrom(id, "pick a discardable gift for fusion")) {
+                return action;
+            }
         }
         return std::nullopt;
     }
@@ -1202,7 +1244,8 @@ struct MirrorShopController::Impl {
         ++fuse_tries;
         if (success) ++fuse_cycles;
         fuse_picks = 0;
-        fuse_keyword_selected = false;
+        fuse_keyword_tapped = false;
+        fuse_keyword_taps = 0;
         fuse_wait = 0;
         fuse_marks.clear();
         if (fuse_cycles >= 3 || fuse_tries >= 4) {
@@ -1224,6 +1267,7 @@ struct MirrorShopController::Impl {
         if (fuse_done) return std::nullopt;
 
         for (int guard = 0; guard < 12; ++guard) {
+            if (fuse_done) return std::nullopt;
             switch (fuse_phase) {
                 case FusePhase::Open: {
                     if (fusePanelOpen()) {
@@ -1247,73 +1291,115 @@ struct MirrorShopController::Impl {
                     return wait(kStateFuse, "fuse: waiting for the fusion tab");
                 }
                 case FusePhase::Keyword: {
-                    if (!fuse_keyword_selected) {
-                        AnchorMatch keyword;
-                        if (find(keywordId(), &keyword)) {
-                            fuse_keyword_selected = true;
+                    // Upstream `enter_fuse` only clicks
+                    // `fuse_gift_confirm_assets` *immediately after* clicking
+                    // `keyword_<archetype>`. The ✓ is painted (greyed) the
+                    // moment the picker exists, so it must never be accepted
+                    // before a keyword tap — that skipped keyword selection and
+                    // stalled/auto-exited the fusion (bug #1).
+                    if (fuse_keyword_tapped) {
+                        AnchorMatch confirm;
+                        if (find(kFuseGiftConfirm, &confirm)) {
+                            fuse_keyword_tapped = false;
+                            fuse_phase = FusePhase::PickGifts;
                             fuse_wait = 0;
-                            return tap(kStateFuse, keywordId(), tapX(keyword),
-                                       tapY(keyword), "select the fusion keyword");
+                            return tap(kStateFuse, kFuseGiftConfirm,
+                                       tapX(confirm), tapY(confirm),
+                                       "confirm the fusion keyword");
                         }
+                        // Give the ✓ a couple of frames to render before
+                        // re-selecting the archetype.
+                        if (++fuse_wait >= 2) {
+                            AnchorMatch keyword;
+                            const bool keyword_visible =
+                                fuse_keyword_taps < 3 &&
+                                find(keywordId(), &keyword);
+                            if (keyword_visible) {
+                                ++fuse_keyword_taps;
+                                fuse_wait = 0;
+                                return tap(kStateFuse, keywordId(),
+                                           tapX(keyword), tapY(keyword),
+                                           "select the fusion keyword");
+                            }
+                            // The picker closed without its ✓: if the panel
+                            // body is back, continue with gift selection.
+                            if (find(kFuseEgoGift) || find(kFuseNinety)) {
+                                fuse_phase = FusePhase::PickGifts;
+                                fuse_wait = 0;
+                                continue;
+                            }
+                        }
+                        if (fuse_wait > 8) {
+                            fuse_phase = FusePhase::ExitPanel;
+                            fuse_exit_taps = 0;
+                            fuse_wait = 0;
+                            continue;
+                        }
+                        return wait(kStateFuse,
+                                    "fuse: waiting for the keyword confirm", 400);
                     }
-                    AnchorMatch confirm;
-                    if (find(kFuseGiftConfirm, &confirm)) {
-                        // The confirm only exists after a keyword was selected.
-                        fuse_keyword_selected = true;
-                        fuse_phase = FusePhase::PickGifts;
+
+                    // 1) A visible archetype keyword means the picker is open.
+                    AnchorMatch keyword;
+                    if (find(keywordId(), &keyword)) {
+                        ++fuse_keyword_taps;
+                        fuse_keyword_tapped = true;
                         fuse_wait = 0;
-                        return tap(kStateFuse, kFuseGiftConfirm, tapX(confirm),
-                                   tapY(confirm), "confirm the fusion keyword");
+                        return tap(kStateFuse, keywordId(), tapX(keyword),
+                                   tapY(keyword), "select the fusion keyword");
                     }
+                    // 2) The fusion screen's empty keyword slot opens the
+                    //    picker (`enter_fuse` step 3). Priority over the ✓.
                     AnchorMatch select;
-                    if (!fuse_keyword_selected &&
-                        find(kFuseToSelectKeyword, &select)) {
+                    if (find(kFuseToSelectKeyword, &select)) {
                         fuse_wait = 0;
                         return tap(kStateFuse, kFuseToSelectKeyword,
                                    tapX(select), tapY(select),
                                    "open the keyword selector");
                     }
-                    if (fuse_keyword_selected ||
-                        (fuse_entered_panel && find(kFuseNinety))) {
+                    // 3) Panel body with no picker rendered: the keyword is
+                    //    already set (later cycle) — go select gifts.
+                    if (find(kFuseEgoGift) || find(kFuseNinety)) {
                         fuse_phase = FusePhase::PickGifts;
                         fuse_wait = 0;
                         continue;
                     }
-                    // The keyword was already set in-game and no selector is
-                    // rendered: advance only inside a genuinely open panel.
-                    if (++fuse_wait > 4 && fusePanelOpen()) {
-                        fuse_phase = FusePhase::PickGifts;
+                    if (++fuse_wait > 6) {
+                        // The keyword control never rendered: leave the panel
+                        // (ExitPanel keeps its own bound, no stuck visit).
+                        fuse_phase = FusePhase::ExitPanel;
+                        fuse_exit_taps = 0;
                         fuse_wait = 0;
                         continue;
-                    }
-                    AnchorMatch open;
-                    if (fuse_open_taps < 4 && find(kFuseGift, &open)) {
-                        ++fuse_open_taps;
-                        fuse_wait = 0;
-                        return tap(kStateFuse, kFuseGift, tapX(open), tapY(open),
-                                   "open the gift fusion panel");
-                    }
-                    if (fuse_wait > 6) {
-                        fuse_done = true;
-                        return std::nullopt;
                     }
                     return wait(kStateFuse, "fuse: waiting for the keyword panel");
                 }
                 case FusePhase::PickGifts: {
-                    AnchorMatch done;
-                    if (find(kFuseNinety, &done)) {
-                        fuse_phase = FusePhase::PressFuse;
-                        fuse_wait = 0;
-                        continue;
-                    }
                     AnchorMatch ego_confirm;
                     if (find(kEgoGiftConfirm, &ego_confirm)) {
                         completeFuseCycle(true);
                         return tap(kStateFuse, kEgoGiftConfirm, tapX(ego_confirm),
                                    tapY(ego_confirm), "confirm the fused gift");
                     }
+                    AnchorMatch ninety;
+                    if (find(kFuseNinety, &ninety)) {
+                        fuse_phase = FusePhase::PressFuse;
+                        fuse_wait = 0;
+                        continue;
+                    }
                     if (fuse_picks < 3) {
-                        if (auto action = fusePickAction()) return *action;
+                        if (auto action = fusePickAction()) {
+                            fuse_wait = 0;
+                            return *action;
+                        }
+                        // Upstream `fuse_useless_gifts` returns when fewer than
+                        // three gifts can be selected (`len(my_list) <= 2`).
+                        if (++fuse_wait > 2) {
+                            completeFuseCycle(false);
+                            continue;
+                        }
+                        return wait(kStateFuse,
+                                    "fuse: waiting for selectable gifts", 400);
                     }
                     fuse_phase = FusePhase::PressFuse;
                     fuse_wait = 0;
@@ -1322,24 +1408,10 @@ struct MirrorShopController::Impl {
                 case FusePhase::PressFuse: {
                     AnchorMatch fuse_button;
                     if (find(kFuseEgoGift, &fuse_button)) {
-                        fuse_phase = FusePhase::ConfirmKeyword;
+                        fuse_phase = FusePhase::ConfirmFuse;
                         fuse_wait = 0;
                         return tap(kStateFuse, kFuseEgoGift, tapX(fuse_button),
                                    tapY(fuse_button), "fuse the gifts");
-                    }
-                    if (++fuse_wait > 8) {
-                        completeFuseCycle(false);
-                        continue;
-                    }
-                    return wait(kStateFuse, "fuse: waiting for the fuse button");
-                }
-                case FusePhase::ConfirmKeyword: {
-                    AnchorMatch confirm;
-                    if (find(kFuseGiftConfirm, &confirm)) {
-                        fuse_phase = FusePhase::ConfirmGift;
-                        fuse_wait = 0;
-                        return tap(kStateFuse, kFuseGiftConfirm, tapX(confirm),
-                                   tapY(confirm), "confirm the fusion");
                     }
                     AnchorMatch ego_confirm;
                     if (find(kEgoGiftConfirm, &ego_confirm)) {
@@ -1351,9 +1423,14 @@ struct MirrorShopController::Impl {
                         completeFuseCycle(false);
                         continue;
                     }
-                    return wait(kStateFuse, "fuse: waiting for the fusion confirm");
+                    return wait(kStateFuse, "fuse: waiting for the fuse button");
                 }
-                case FusePhase::ConfirmGift: {
+                case FusePhase::ConfirmFuse: {
+                    // Upstream `fuse_useless_gifts` (`in_shop.py:626-651`) and
+                    // `fuse_system_gifts` (`767-777`) confirm the post-fuse
+                    // preview with `enhance_and_fuse_and_sell_confirm_assets`,
+                    // then collect with `ego_gift_get_confirm_assets` — NOT the
+                    // keyword picker's `fuse_gift_confirm_assets`.
                     AnchorMatch ego_confirm;
                     if (find(kEgoGiftConfirm, &ego_confirm)) {
                         completeFuseCycle(true);
@@ -1361,21 +1438,37 @@ struct MirrorShopController::Impl {
                                    tapY(ego_confirm), "collect the fused gift");
                     }
                     AnchorMatch confirm;
-                    if (find(kFuseGiftConfirm, &confirm)) {
-                        fuse_wait = 0;
-                        return tap(kStateFuse, kFuseGiftConfirm, tapX(confirm),
+                    if (find(kSellConfirm, &confirm) && fuse_wait < 10) {
+                        ++fuse_wait;
+                        return tap(kStateFuse, kSellConfirm, tapX(confirm),
                                    tapY(confirm), "confirm the fusion");
                     }
-                    if (++fuse_wait > 8) {
+                    if (++fuse_wait > 10) {
                         completeFuseCycle(false);
                         continue;
                     }
-                    return wait(kStateFuse, "fuse: waiting for the fused gift");
+                    return wait(kStateFuse, "fuse: waiting for the fusion confirm");
                 }
                 case FusePhase::ExitPanel: {
                     if (!fusePanelOpen()) {
                         fuse_done = true;
                         return std::nullopt;
+                    }
+                    // Clear a leftover post-fuse preview / result dialog before
+                    // dismissing the panel, so it can never be left on screen.
+                    AnchorMatch ego_confirm;
+                    if (fuse_exit_taps < 3 &&
+                        find(kEgoGiftConfirm, &ego_confirm)) {
+                        ++fuse_exit_taps;
+                        return tap(kStateFuse, kEgoGiftConfirm,
+                                   tapX(ego_confirm), tapY(ego_confirm),
+                                   "dismiss the fused gift result");
+                    }
+                    AnchorMatch preview;
+                    if (fuse_exit_taps < 3 && find(kSellConfirm, &preview)) {
+                        ++fuse_exit_taps;
+                        return tap(kStateFuse, kSellConfirm, tapX(preview),
+                                   tapY(preview), "dismiss the fusion preview");
                     }
                     AnchorMatch ret;
                     if (find(kReturn, &ret)) {
@@ -1629,7 +1722,8 @@ struct MirrorShopController::Impl {
         fuse_cycles = 0;
         fuse_tries = 0;
         fuse_picks = 0;
-        fuse_keyword_selected = false;
+        fuse_keyword_tapped = false;
+        fuse_keyword_taps = 0;
         fuse_entered_panel = false;
         fuse_open_taps = 0;
         fuse_exit_taps = 0;
@@ -1708,7 +1802,14 @@ ShopAction MirrorShopController::step(const FrameView& frame,
     // A shop modal (keyword refresh / power-up / fusion panels) may cover
     // `shop_coins_assets` and every panel anchor. Treating that as "left the
     // shop" used to `resetAll()` mid-dialog and wipe the refresh sub-state.
-    if (!d.shopVisible() && !d.dialogVisible()) {
+    //
+    // The fusion keyword picker / post-fuse overlay can hide every anchor the
+    // detector knows (the active archetype's crop included). Once the panel was
+    // proven open, a fusion cycle owns the frame until it ends, so a single
+    // unmatched frame must not wipe the visit ("卡住然后自动退出").
+    const bool fuse_owns_frame =
+        d.stage == Stage::Fuse && d.fuse_entered_panel && !d.fuse_done;
+    if (!d.shopVisible() && !d.dialogVisible() && !fuse_owns_frame) {
         d.resetAll();
         ShopAction action;
         action.handled = false;

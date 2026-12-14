@@ -1,6 +1,6 @@
 # Windows + ADB Real-Device Debugging Playbook (for Subagents)
 
-When debugging `aalc-android` on the connected USB Android 15 phone (`vivo V2338A`, `10CE1N08MF000CH`):
+When debugging `AALC-Meow` (`io.github.aalc.meow`) on the connected USB Android 15 phone (`vivo V2338A`, `10CE1N08MF000CH`):
 
 1. **ADB binary**: `C:/Users/16049/AppData/Local/Android/Sdk/platform-tools/adb.exe`
 2. **Git-Bash / MSYS path mangling**: ALWAYS prefix bash commands with:
@@ -17,7 +17,11 @@ When debugging `aalc-android` on the connected USB Android 15 phone (`vivo V2338
    - Use `uiautomator dump /sdcard/ui.xml && "$ADB" pull /sdcard/ui.xml ui.xml` ONLY when you need button coordinates once.
 5. **Memory check (shell UID 2000 daemon)**:
    ```bash
-   "$ADB" shell 'p=$(pidof io.github.aalc.android:daemon); dumpsys meminfo $p | grep -E "Native Heap|Dalvik Heap|TOTAL PSS|TOTAL RSS"'
+   "$ADB" shell 'p=$(pidof io.github.aalc.meow:daemon); dumpsys meminfo $p | grep -E "Native Heap|Dalvik Heap|TOTAL PSS|TOTAL RSS"'
    ```
 6. **Avoid `adb push dir/ remote/dir` nesting**: if pushing a directory onto an existing remote directory, `rm -rf` the remote target first or push `dir/.` so adb doesn't nest `dir/dir`.
 7. **Screen lock check before `adb install`**: if `dumpsys window | grep mDreamingLockscreen=true`, ask the coordinator/user to unlock the phone before installing.
+8. **Launch the app**: the installed package is `io.github.aalc.meow`, while the application class keeps the `io.github.aalc.android.app` Java namespace:
+   ```bash
+   "$ADB" shell am start -n io.github.aalc.meow/io.github.aalc.android.app.MainActivity
+   ```

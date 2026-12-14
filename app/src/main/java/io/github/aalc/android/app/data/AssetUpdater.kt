@@ -339,7 +339,7 @@ class AssetUpdater(private val context: Context) {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "AALC-Android-Updater/1.0")
+                setRequestProperty("User-Agent", "AALC-Meow-Updater/1.0")
             }
             val code = conn.responseCode
             if (code in 301..308) {

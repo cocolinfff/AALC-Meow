@@ -135,6 +135,21 @@ constexpr float kMirrorRoadMatchRadius = 140.0f;
 /// Upstream `mouse_drag(..., drag_time=1.5)` / `change_times = 5`.
 constexpr int kMirrorCameraDragMs = 1500;
 constexpr int kMirrorCameraDragLimit = 5;
+/// A camera drag that moves the bus less than this (in frame pixels) proves the
+/// map did not scroll. Two such drags in a row mean the map is pinned at a
+/// scroll boundary: at the Boss column the map's RIGHT edge cannot be dragged to
+/// `x < 150*s` at all, so the remaining 1.5 s drags only waste time (and can
+/// jitter the node the boss tap is anchored on). Stop dragging and path from
+/// wherever the bus is instead.
+constexpr int kMirrorBusStallPx = 20;
+constexpr int kMirrorCameraEdgeStallLimit = 2;
+/// A detected Boss in the ADJACENT column is tapped at its own centre rather
+/// than at the fixed `bus + 500*s` road slot: at the right scroll edge the last
+/// column can sit closer to / farther from the bus than 500*s, and the Boss may
+/// be one row off the three fixed slots. The adjacent column is `500*s` away;
+/// accept 0.6x..1.4x of that so a two-columns-away Boss is never clicked.
+constexpr float kMirrorBossColumnMinScale = 0.6f;
+constexpr float kMirrorBossColumnMaxScale = 1.4f;
 /// `!bus.found` recovery: two gentle pans (`(240,360) <-> (760,360)` at 720p),
 /// then a bounded number of settle ticks before the stall watchdog decides.
 constexpr int kMirrorBusMissPanLimit = 2;
@@ -280,6 +295,11 @@ const char* const kMirrorNodeShop = "mirror/road_in_mir/shop";
 const char* const kMirrorNodeBattle = "mirror/road_in_mir/battle";
 const char* const kMirrorNodeFocused = "mirror/road_in_mir/focused_encounter";
 const char* const kMirrorNodeRisky = "mirror/road_in_mir/risky_encounter";
+/// The floor Boss. `best.onnx` reports it as `boss_battle` (class #1); this
+/// crop is only a fallback when the bundle ships a `boss_battle` sprite, but it
+/// is also the seam the host tests use to inject a Boss node (the model is not
+/// available without ORT).
+const char* const kMirrorNodeBoss = "mirror/road_in_mir/boss_battle";
 /// The road-stripe crops (`up` / `mid` / `down`). Upstream never taps these to
 /// walk the map (they are the road art the touch path crosses), and neither does
 /// the runner; they are kept listed so a regression that reintroduces them is a
@@ -617,6 +637,11 @@ struct TaskRunner::Impl {
     /// `rewards_acquired_assets` taps for the current reward visit (bounded).
     int mirror_reward_acquired_taps = 0;
     bool theme_packs_loaded = false;
+    /// True while the Mirror Hub / Resume dialog owns the frame. Entry tap
+    /// budgets are re-armed once per hub visit, and the recovery ladders must
+    /// never dismiss the dialog with the Drive/Window nav, a blank corner or Esc
+    /// (the live-phone "enter mirror, immediately cancel" loop).
+    bool mirror_entry_active = false;
 
     // ---- mirror run state machine (reward page / floor / map / events) ----
     /// Explicit reward-page stage (0 = claim, 1 = use-enkephalin, 2 = bonuses,
@@ -711,6 +736,19 @@ struct TaskRunner::Impl {
     bool map_have_bus_pos = false;
     /// Consecutive map-page ticks with no bus (bounded gentle pan recovery).
     int map_bus_misses = 0;
+    /// Camera-drag boundary detection: the bus position when the last drag was
+    /// issued, how many consecutive drags moved it <= `kMirrorBusStallPx`, and
+    /// the latch that stops dragging once the map is pinned at a scroll edge.
+    int map_drag_prev_bus_x = 0;
+    int map_drag_prev_bus_y = 0;
+    bool map_drag_prev_valid = false;
+    int map_drag_stalls = 0;
+    bool map_camera_edge = false;
+    /// A detected adjacent Boss is tapped at its own centre. `map_pending_boss`
+    /// marks the pending `enter_assets` wait; `map_boss_tried` stops re-tapping
+    /// a Boss that did not open until the bus moves / the map is re-scanned.
+    bool map_pending_boss = false;
+    bool map_boss_tried = false;
     /// Battle / touch-automation latches.
     bool battle_visible_latched = false;
     bool combat_touch_only = false;
@@ -1021,7 +1059,7 @@ struct TaskRunner::Impl {
             if (anchor_id == entry) return 1;
         }
         static const char* const twice[] = {
-            id::kMirrorEnterMirror, id::kMirrorEnterAssets, id::kPassClaimAll,
+            id::kPassClaimAll,
             // The gift Select button stays on screen while the popup closes; a
             // swallowed tap must be allowed to retry (upstream loops it), and
             // `mirror_reward_stage` / `reward_clear_latched` are the real guards.
@@ -1030,6 +1068,17 @@ struct TaskRunner::Impl {
         };
         for (const char* entry : twice) {
             if (anchor_id == entry) return 2;
+        }
+        // Upstream `road_to_mir` re-clicks `enter_assets` / `enter_mirror_assets`
+        // on EVERY loop iteration (`continue`) for up to 30 attempts - they are
+        // not toggles. A budget of 2 was spent on the first run, so a later
+        // re-entry skipped the Resume/Enter popup, fell through to the Drive nav
+        // and closed the hub again (the live-phone "enter mirror, immediately
+        // cancel" loop). `handleMirrorEntry` also re-arms these per hub visit.
+        if (anchor_id == id::kMirrorEnterMirror ||
+            anchor_id == id::kMirrorEnterAssets ||
+            anchor_id == id::kMirrorQuickStart) {
+            return 30;
         }
         if (anchor_id == id::kMirrorTeamConfirm ||
             anchor_id == id::kMirrorGiftConfirm) {
@@ -1061,6 +1110,17 @@ struct TaskRunner::Impl {
             }
         }
         tap_counts.emplace_back(anchor_id, 1);
+    }
+
+    /// Forgets every tap recorded for one id, so a fresh hub visit gets a fresh
+    /// entry budget (the tap_count lives for the whole task run otherwise).
+    void resetTapCount(const std::string& anchor_id) {
+        tap_counts.erase(
+            std::remove_if(tap_counts.begin(), tap_counts.end(),
+                           [&anchor_id](const std::pair<std::string, int>& entry) {
+                               return entry.first == anchor_id;
+                           }),
+            tap_counts.end());
     }
 
     /// Taps the first matching anchor of a priority ladder that still has
@@ -1201,6 +1261,31 @@ struct TaskRunner::Impl {
             step.anchor = wait_id;
             step.matched = true;
             return step;
+        }
+
+        // -- 0a: the Mirror Hub / Resume dialog must be accepted, never closed -
+        // On the hub the bottom-nav `window` / `drive` buttons are still on
+        // screen under the dialog, and both the "direct window jump" below and
+        // the blank-corner / Esc last resort CLOSE the Resume popup. That was
+        // the live-phone loop: enter the mirror -> recovery taps the nav -> the
+        // popup is cancelled -> try to enter again. Resume / enter instead.
+        if (task == "mirror_dungeon" && mirrorEntrySurfaceVisible(frame)) {
+            static const LadderEntry hub_ladder[] = {
+                {id::kMirrorResume, 1200},
+                {id::kMirrorEnterMirror, 1200},
+                {id::kMirrorEnterAssets, 1200},
+            };
+            TaskStep picked;
+            if (tapLadder(frame, hub_ladder,
+                          sizeof(hub_ladder) / sizeof(hub_ladder[0]), state_name,
+                          picked)) {
+                return picked;
+            }
+            TaskStep hub_wait =
+                waitStep(state_name, 500,
+                         "mirror hub: waiting for the resume/enter button");
+            hub_wait.matched = true;
+            return hub_wait;
         }
 
         // -- 0b: reconnect (upstream `retry()` runs at the top of the loop) --
@@ -1465,6 +1550,11 @@ struct TaskRunner::Impl {
             // Upstream `retry()` probes every one of these with `model="clam"`;
             // `only_option` and the update/renew plates are small dialogs that
             // must not be found full-frame.
+            // A generic `only_option` confirm can be part of the Mirror Hub's
+            // Resume dialog; dismissing it here would cancel the resume. Leave
+            // that dialog to `handleMirrorEntry()` / `backToLobby()`.
+            const bool mirror_surface =
+                task == "mirror_dungeon" && mirrorEntrySurfaceVisible(frame);
             static const struct {
                 const char* id_id;
                 int settle_ms;
@@ -1474,6 +1564,10 @@ struct TaskRunner::Impl {
                 {id::kOnlyOption, 500},
             };
             for (const auto& guard : clear_guards) {
+                if (mirror_surface &&
+                    std::string(guard.id_id) == id::kOnlyOption) {
+                    continue;
+                }
                 const Hit hit = probe(frame, guard.id_id, SearchWindow::Clam);
                 if (!hit.found) continue;
                 if (tapsOf(guard.id_id) >= tapBudgetFor(guard.id_id)) continue;
@@ -4871,10 +4965,16 @@ struct TaskRunner::Impl {
     /// Upstream `search_road.py::get_node_weight` on one candidate node.
     /// `matches` is filled by the caller's visual pass; the class weights are
     /// the upstream priority (`shop 3, event 3, battle 2, risky 1, focused 0`,
-    /// boss 2, abnormality-focused 0).
+    /// abnormality-focused 0). The Boss wins every slot: upstream's route graph
+    /// treats `boss_battle` as the floor's terminal node (`all_node_weight` 6),
+    /// and `get_node_weight` never returns a Boss weight because its five
+    /// template probes have no Boss sprite - ours must, or a Boss that happens
+    /// to sit in a road slot is ranked below an ordinary battle and the floor
+    /// never ends. The ONNX head calls it `boss_battle`; accept `boss` too.
     static int nodeWeight(const std::string& class_name) {
+        if (class_name == "boss_battle" || class_name == "boss") return 6;
         if (class_name == "shop" || class_name == "event") return 3;
-        if (class_name == "battle" || class_name == "boss_battle") return 2;
+        if (class_name == "battle") return 2;
         if (class_name == "risky_encounter") return 1;
         if (class_name == "focused_encounter" ||
             class_name == "abnormality_focused_encounter") {
@@ -4920,7 +5020,9 @@ struct TaskRunner::Impl {
             return false;
         }
         if (!map_page_active) {
-            // Entering the map page means a new mirror run started.
+            // Entering the map page means a new mirror run started: the hub /
+            // Resume entry surface is behind us.
+            mirror_entry_active = false;
             reward_clear_latched = false;
             tap_counts.clear();
             if (completed != mirror_setup_completed) {
@@ -5028,6 +5130,8 @@ struct TaskRunner::Impl {
             if (enter.found) {
                 map_tapped_pending_enter = false;
                 map_pending_road = -1;
+                map_pending_boss = false;
+                map_boss_tried = false;
                 map_enter_retries = 0;
                 // A connected tap is real progress: a later bus position may
                 // try every road again.
@@ -5042,10 +5146,20 @@ struct TaskRunner::Impl {
                                 "waiting for the node enter button");
                 return true;
             }
-            // This road does not connect (`enter_assets` never appeared): mark
-            // it tried so the picker moves on to the next legal road.
             map_tapped_pending_enter = false;
             map_enter_retries = 0;
+            // The Boss is not one of the three fixed road slots: it gets its
+            // own bounded attempt and then falls back to the road slots.
+            if (map_pending_boss) {
+                map_pending_boss = false;
+                map_boss_tried = true;
+                step = waitStep(
+                    "MIRROR_MAP_NODE", 250,
+                    "boss node did not open; trying the bus-anchored roads");
+                return true;
+            }
+            // This road does not connect (`enter_assets` never appeared): mark
+            // it tried so the picker moves on to the next legal road.
             if (map_pending_road >= 0) {
                 map_tried_roads_mask |= (1 << map_pending_road);
             }
@@ -5107,7 +5221,8 @@ struct TaskRunner::Impl {
         map_bus_misses = 0;
 
         // A significant bus move (a node was entered, or the camera panned)
-        // means every road may connect from the new cell again.
+        // means every road may connect from the new cell again, and the map is
+        // demonstrably scrollable (drop the boundary latch).
         if (map_have_bus_pos &&
             (std::abs(static_cast<long long>(bus.match.tap_x) - map_last_bus_x) >
                  40 ||
@@ -5115,6 +5230,10 @@ struct TaskRunner::Impl {
                  40)) {
             map_tried_roads_mask = 0;
             map_nodes_scanned = false;
+            map_boss_tried = false;
+            map_camera_edge = false;
+            map_drag_stalls = 0;
+            map_drag_prev_valid = false;
         }
         map_last_bus_x = bus.match.tap_x;
         map_last_bus_y = bus.match.tap_y;
@@ -5122,12 +5241,34 @@ struct TaskRunner::Impl {
 
         // Camera alignment: upstream `search_road.py` drags the bus into
         // `y in [675*s, 700*s], x < 150*s` with `drag_time = 1.5` and at most
-        // `change_times = 5` attempts.
+        // `change_times = 5` attempts. At the map's RIGHT scroll edge (the Boss
+        // column) the horizontal target is unreachable, so measure the drags:
+        // two in a row that do not move the bus mean the boundary is reached,
+        // and dragging further only wastes 1.5 s per attempt (and can shift the
+        // Boss pixel a pending tap was aimed at).
         const bool aligned = bus.match.tap_y > static_cast<int>(675.0f * s) &&
                              bus.match.tap_y < static_cast<int>(700.0f * s) &&
                              bus.match.tap_x < static_cast<int>(150.0f * s);
-        if (!aligned && map_camera_drags < kMirrorCameraDragLimit) {
+        if (!aligned && !map_camera_edge && map_drag_prev_valid) {
+            const int moved_x =
+                std::abs(bus.match.tap_x - map_drag_prev_bus_x);
+            const int moved_y =
+                std::abs(bus.match.tap_y - map_drag_prev_bus_y);
+            if (moved_x <= kMirrorBusStallPx && moved_y <= kMirrorBusStallPx) {
+                ++map_drag_stalls;
+            } else {
+                map_drag_stalls = 0;
+            }
+            if (map_drag_stalls >= kMirrorCameraEdgeStallLimit) {
+                map_camera_edge = true;
+            }
+        }
+        if (!aligned && !map_camera_edge &&
+            map_camera_drags < kMirrorCameraDragLimit) {
             ++map_camera_drags;
+            map_drag_prev_bus_x = bus.match.tap_x;
+            map_drag_prev_bus_y = bus.match.tap_y;
+            map_drag_prev_valid = true;
             const int target_x = static_cast<int>(std::lround(80.0 * s));
             const int target_y = static_cast<int>(std::lround(690.0 * s));
             step = swipeStep("MIRROR_MAP_CAMERA", bus.match.tap_x,
@@ -5145,6 +5286,28 @@ struct TaskRunner::Impl {
             return true;
         }
 
+        // A detected Boss in the adjacent column is clicked at its own centre.
+        // This is the Boss-column case the fixed slots miss: at the right scroll
+        // edge the Boss can sit farther right than `bus + 500*s` and/or one row
+        // off `+50 / +450 / -400*s`, so every slot tap misses and the bot fell
+        // through to the road-failure loop, then the stall watchdog exited the
+        // run. Upstream identifies the `boss_battle` node and routes to it.
+        if (!map_boss_tried) {
+            const int fw = frame.width > 0 ? frame.width : 1280;
+            const DetectedNode* boss =
+                adjacentBossNode(bus.match.tap_x, s, fw, fh);
+            if (boss != nullptr) {
+                map_tapped_pending_enter = true;
+                map_pending_boss = true;
+                map_pending_road = -1;
+                map_enter_retries = 0;
+                step = tapStep("MIRROR_MAP_NODE", "mirror_node", boss->cx,
+                               boss->cy, kMirrorNodeSettleMs,
+                               "tap the floor boss node");
+                return true;
+            }
+        }
+
         // Choose the best UNTRIED road of the three bus-anchored slots.
         const int road = pickMirrorRoad(bus.match.tap_x, bus.match.tap_y, s,
                                         map_tried_roads_mask);
@@ -5159,6 +5322,7 @@ struct TaskRunner::Impl {
             if (road_x > 0 && road_x < fw && road_y > 0 && road_y < fh) {
                 map_tapped_pending_enter = true;
                 map_pending_road = road;
+                map_pending_boss = false;
                 map_enter_retries = 0;
                 step = tapStep(
                     "MIRROR_MAP_NODE", "mirror_node", road_x, road_y,
@@ -5176,6 +5340,8 @@ struct TaskRunner::Impl {
         // the wait does not refresh the stall clock, so a truly wedged map page
         // still reaches the watchdog.
         map_tried_roads_mask = 0;
+        // A full road cycle failed: give a detected Boss another attempt too.
+        map_boss_tried = false;
         step = waitStep("MIRROR_MAP_NODE", 600,
                         "no mirror road connected; re-scanning the map");
         return true;
@@ -5183,8 +5349,9 @@ struct TaskRunner::Impl {
 
     /// Gathers the map's candidate nodes once per frame:
     ///   1. `ocr->detectNodes()` (best.onnx) - unavailable in the host build;
-    ///   2. otherwise the five node crops (`event`, `shop`, `battle`,
-    ///      `focused_encounter`, `risky_encounter`) via `matchAll`.
+    ///   2. otherwise the node crops (`event`, `shop`, `battle`,
+    ///      `focused_encounter`, `risky_encounter`, `boss_battle`) via
+    ///      `matchAll`.
     ///
     /// Only nodes the bus can actually reach are kept: left of
     /// `bus.tap_x + 130 * h/720` or inside the bus's own cell are dropped (the
@@ -5215,10 +5382,11 @@ struct TaskRunner::Impl {
         if (candidates.empty()) {
             static const char* const kNodeCrops[] = {
                 id::kMirrorNodeEvent, id::kMirrorNodeShop, id::kMirrorNodeBattle,
-                id::kMirrorNodeFocused, id::kMirrorNodeRisky};
-            static const char* const kNodeClasses[] = {"event", "shop", "battle",
-                                                      "focused_encounter",
-                                                      "risky_encounter"};
+                id::kMirrorNodeFocused, id::kMirrorNodeRisky,
+                id::kMirrorNodeBoss};
+            static const char* const kNodeClasses[] = {
+                "event", "shop", "battle", "focused_encounter",
+                "risky_encounter", "boss_battle"};
             for (std::size_t i = 0; i < sizeof(kNodeCrops) / sizeof(kNodeCrops[0]);
                  ++i) {
                 const std::vector<AnchorMatch> hits = matchAll(frame, kNodeCrops[i]);
@@ -5252,6 +5420,32 @@ struct TaskRunner::Impl {
             map_nodes.push_back(node);
         }
         map_dpad_direction = down_votes > up_votes ? 1 : -1;
+    }
+
+    /// The floor Boss if the model placed it in the column NEXT to the bus.
+    /// `scanMapNodes()` has already dropped everything left of / inside the bus
+    /// cell, so only the column distance has to be checked: `500*s` is the
+    /// upstream column gap, and 0.6x..1.4x of it accepts the right-scroll-edge
+    /// squeeze without ever clicking a Boss two columns away.
+    [[nodiscard]] const DetectedNode* adjacentBossNode(int bus_x, float s, int fw,
+                                                       int fh) const {
+        const double min_dx =
+            static_cast<double>(kMirrorRoadDx) * kMirrorBossColumnMinScale * s;
+        const double max_dx =
+            static_cast<double>(kMirrorRoadDx) * kMirrorBossColumnMaxScale * s;
+        const DetectedNode* best = nullptr;
+        for (const DetectedNode& node : map_nodes) {
+            if (node.class_name != "boss_battle" && node.class_name != "boss") {
+                continue;
+            }
+            const double dx = static_cast<double>(node.cx - bus_x);
+            if (dx < min_dx || dx > max_dx) continue;
+            if (node.cx < 0 || node.cx >= fw || node.cy < 0 || node.cy >= fh) {
+                continue;
+            }
+            if (best == nullptr || node.score > best->score) best = &node;
+        }
+        return best;
     }
 
     /// `search_road.py::_get_next_position` + `get_node_weight`: ranks the three
@@ -5299,7 +5493,43 @@ struct TaskRunner::Impl {
         return best_road;
     }
 
+    /// Any anchor that means "the Mirror Hub / Resume dialog owns this frame":
+    /// the big Enter button, the mirror card's enter arrow, the Resume text of
+    /// the continue popup, or the team/quick-start plates. While one is on
+    /// screen the bot must never click the Drive/Window nav underneath it (that
+    /// closed the popup), tap a blank corner or inject Esc.
+    bool mirrorEntrySurfaceVisible(const FrameView& frame) {
+        static const char* const kSurface[] = {
+            id::kMirrorResume,        id::kMirrorEnterMirror,
+            id::kMirrorEnterAssets,   id::kMirrorQuickStart,
+            id::kMirrorEnterMirrorConfirm,
+        };
+        for (const char* anchor_id : kSurface) {
+            if (probe(frame, anchor_id, SearchWindow::Normal).found) return true;
+        }
+        return false;
+    }
+
+    /// Re-arms the entry anchors once per Mirror Hub visit, so taps spent on a
+    /// previous run can never exhaust the budget of the current re-entry.
+    void resetEntryTapCounts() {
+        resetTapCount(id::kMirrorResume);
+        resetTapCount(id::kMirrorEnterMirror);
+        resetTapCount(id::kMirrorEnterAssets);
+        resetTapCount(id::kMirrorQuickStart);
+    }
+
     bool handleMirrorEntry(const FrameView& frame, TaskStep& step) {
+        const bool entry_surface = mirrorEntrySurfaceVisible(frame);
+        if (entry_surface) {
+            if (!mirror_entry_active) {
+                mirror_entry_active = true;
+                resetEntryTapCounts();
+            }
+        } else {
+            mirror_entry_active = false;
+        }
+
         // `enter_mirror_confirm` is NOT here: it is only valid on the Mirror
         // Team page (handled by `handleMirrorTeam()`), never on the Shop.
         static const LadderEntry entry_ladder[] = {
@@ -5311,6 +5541,21 @@ struct TaskRunner::Impl {
         if (tapLadder(frame, entry_ladder,
                       sizeof(entry_ladder) / sizeof(entry_ladder[0]),
                       "MIRROR_ENTRY", step)) {
+            return true;
+        }
+
+        // The hub / Resume dialog is on screen but its tappable anchor has not
+        // rendered yet (a transition frame) or a tap was swallowed. WAIT: the
+        // Drive / mirror-card buttons are still visible underneath the modal,
+        // and tapping them is exactly what closed the resume popup on the live
+        // phone. Upstream `road_to_mir` only ever clicks the popup's own
+        // buttons and re-screenshots otherwise.
+        if (entry_surface) {
+            TaskStep wait =
+                waitStep("MIRROR_ENTRY", 500,
+                         "mirror hub: waiting for the resume/enter button");
+            wait.matched = true;  // a known screen, not a lost one
+            step = wait;
             return true;
         }
 
@@ -5641,6 +5886,7 @@ struct TaskRunner::Impl {
         lobby_fallback_flips = 0;
         title_tap_index = 0;
         map_page_active = false;
+        mirror_entry_active = false;
         combat_finished = false;
         team_selected = false;
         team_select_step = 0;
@@ -5723,6 +5969,13 @@ struct TaskRunner::Impl {
         map_last_bus_x = 0;
         map_last_bus_y = 0;
         map_bus_misses = 0;
+        map_drag_prev_bus_x = 0;
+        map_drag_prev_bus_y = 0;
+        map_drag_prev_valid = false;
+        map_drag_stalls = 0;
+        map_camera_edge = false;
+        map_pending_boss = false;
+        map_boss_tried = false;
     }
 
     /// Fresh Mirror Dungeon run: the team / starlight / initial-gift latches all

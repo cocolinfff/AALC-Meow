@@ -80,7 +80,7 @@ private enum class AalcTab(val label: String, val icon: ImageVector) {
 }
 
 /**
- * Main AALC-Android mobile workspace:
+ * Main AALC-Meow mobile workspace:
  * - Top half: Unobstructed 16:9 Virtual Display preview + Tap-to-Intervene + slim bottom control bar + PiP
  * - Bottom half: 4-tab Material 3 configuration & diagnostics workspace
  * - In Picture-in-Picture mode: pure preview-only full-bleed 16:9 window

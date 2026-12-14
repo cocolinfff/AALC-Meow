@@ -160,6 +160,11 @@ constexpr const char* kFuseConfirm = "mirror/shop/fuse_gift_confirm_assets";
 constexpr const char* kFuseNinety = "mirror/shop/fuse_90%_assets";
 constexpr const char* kFuseEgoGift = "mirror/shop/fuse_ego_gift_assets";
 constexpr const char* kFuseLabel = "mirror/shop/fuse_label";
+/// Post-fuse preview dialog ✓ — upstream `enhance_and_fuse_and_sell_confirm_assets`
+/// (`in_shop.py:653-656`, `770-773`). Deliberately a *different* anchor from the
+/// keyword picker's `fuse_gift_confirm_assets`.
+constexpr const char* kPostFuseConfirm =
+    "mirror/shop/enhance_and_fuse_and_sell_confirm_assets";
 
 // ---------------------------------------------------------------------------
 // rules.json loader against the real build-assets tree
@@ -1000,40 +1005,41 @@ void testFuseMissingButtonBounded() {
     action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
     CHECK_STR(action.anchor, kFuseConfirm);
 
-    // Pick one gift, then wait for a fuse button that never appears.
+    // Three copies of the same discardable gift (multi-target) are selected,
+    // then the panel has no fuse button at all: the cycle must time out,
+    // dismiss the panel a bounded number of times, and hand over to Leave.
     script.setScreen({{kShopCoins, {551, 137, 0.95f}},
-                      {abandoned, {400, 300, 0.95f}},
                       {kFuseConfirm, {750, 582, 0.95f}}});
-    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
-    CHECK_STR(action.anchor, abandoned);
+    script.setMulti({{abandoned,
+                      {{300, 300, 0.95f}, {500, 300, 0.95f},
+                       {700, 300, 0.95f}}}});
+    for (int pick = 0; pick < 3; ++pick) {
+        action = controller.step(flatFrame(), team, 1, engine, &script,
+                                 nullptr);
+        CHECK_STR(action.action, "tap");
+        CHECK_STR(action.anchor, abandoned);
+    }
 
-    int waits = 0;
-    bool blank_dismissed = false;
-    for (int tick = 0; tick < 10; ++tick) {
-        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
-        if (action.action == "wait") ++waits;
+    int blank_taps = 0;
+    int fuse_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 24; ++tick) {
+        action = controller.step(flatFrame(), team, 1, engine, &script,
+                                 nullptr);
+        if (action.anchor == kFuseEgoGift) ++fuse_taps;
         if (action.anchor.empty() && action.action == "tap") {
-            blank_dismissed = true;
+            ++blank_taps;
             CHECK_EQ(action.x, 64);  // frame.width * 0.05 at 1280x720
             CHECK_EQ(action.y, 36);
         }
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
     }
-    CHECK(waits <= 10);  // bounded: one timeout, not an endless shelf loop
-    CHECK(blank_dismissed);
-
-    // The panel is still "open" (confirm anchor) but the return button now
-    // closes it cleanly.
-    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
-                      {kFuseConfirm, {750, 582, 0.95f}},
-                      {kReturn, {1132, 644, 0.95f}}});
-    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
-    if (action.anchor == kReturn) {
-        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
-                          {kLeave, {1132, 647, 0.95f}}});
-        action = controller.step(flatFrame(), team, 1, engine, &script,
-                                 nullptr);
-    }
-    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    CHECK_EQ(fuse_taps, 0);  // never presses a fuse button that is absent
+    CHECK_EQ(blank_taps, 3); // bounded dismissal, not an endless shelf loop
+    CHECK(reached_leave);
 }
 
 void testFuseBoundedPass() {
@@ -1080,16 +1086,18 @@ void testFuseBoundedPass() {
         action = step();
         CHECK_STR(action.anchor, kFuseConfirm);
 
-        // Three distinct discardable gifts.
-        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
-                          {gifts[0], {300, 300, 0.95f}},
-                          {gifts[1], {500, 300, 0.95f}},
-                          {gifts[2], {700, 300, 0.95f}}});
+        // Three distinct discardable gifts (multi-target positions).
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+        script.setMulti({{gifts[0], {{300, 300, 0.95f}}},
+                         {gifts[1], {{500, 300, 0.95f}}},
+                         {gifts[2], {{700, 300, 0.95f}}}});
         for (int pick = 0; pick < 3; ++pick) {
             action = step();
             CHECK_STR(action.action, "tap");
             CHECK_STR(action.state, "MIRROR_SHOP_FUSE");
+            CHECK_STR(action.anchor, gifts[pick]);
         }
+        script.setMulti({});
 
         // 90% is reached -> press the fuse button.
         script.setScreen({{kShopCoins, {551, 137, 0.95f}},
@@ -1098,10 +1106,13 @@ void testFuseBoundedPass() {
         action = step();
         CHECK_STR(action.anchor, kFuseEgoGift);
 
+        // Post-fuse preview uses `enhance_and_fuse_and_sell_confirm_assets`,
+        // never the keyword picker's `fuse_gift_confirm_assets`.
         script.setScreen({{kShopCoins, {551, 137, 0.95f}},
-                          {kFuseConfirm, {750, 582, 0.95f}}});
+                          {kPostFuseConfirm, {740, 584, 0.95f}}});
         action = step();
-        CHECK_STR(action.anchor, kFuseConfirm);
+        CHECK_STR(action.anchor, kPostFuseConfirm);
+        CHECK(action.anchor != kFuseConfirm);
 
         script.setScreen({{kShopCoins, {551, 137, 0.95f}},
                           {kEgoConfirm, {602, 531, 0.95f}}});
@@ -1119,6 +1130,195 @@ void testFuseBoundedPass() {
         const ShopAction action = step();
         CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
     }
+}
+
+/// Bug #1 regression: `fuse_gift_confirm_assets` (the ✓) is drawn on the
+/// keyword picker before an archetype is chosen. Upstream `enter_fuse` clicks
+/// `keyword_<archetype>` first and only then the ✓. The FSM must open the
+/// keyword selector and select the archetype before it accepts the confirm.
+void testFuseKeywordGatedBeforeConfirm() {
+    constexpr const char* kKeywordBleed = "mirror/shop/keyword/keyword_bleed";
+    const std::string gift =
+        "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    // Fusion page: the empty keyword slot AND a (greyed) ✓ are both visible.
+    // The FSM must tap the slot, never the ✓.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseToSelect, {367, 330, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    script.setMulti({});
+    ShopAction action = step();
+    CHECK_STR(action.anchor, kFuseToSelect);
+    CHECK(action.anchor != kFuseConfirm);
+
+    // Picker open with the ✓ already painted: the keyword still wins.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}},
+                      {kKeywordBleed, {300, 320, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kKeywordBleed);
+    CHECK(action.anchor != kFuseConfirm);
+
+    // Only after that keyword tap may the ✓ confirm the selection.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}},
+                      {kKeywordBleed, {300, 320, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kFuseConfirm);
+
+    // Picker closed: gift selection starts, and the keyword is not re-tapped.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+    script.setMulti({{gift, {{400, 300, 0.95f}}}});
+    action = step();
+    CHECK_STR(action.state, "MIRROR_SHOP_FUSE");
+    CHECK_STR(action.action, "tap");
+    CHECK_STR(action.anchor, gift);
+}
+
+/// Three copies of the *same* discardable gift must all be selectable. A
+/// single-best `find` re-tapped one tile (de-duped) and never reached three.
+void testFusePicksSameGiftThreeTimes() {
+    const std::string gift =
+        "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    // Enter the panel and confirm the keyword.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}}});
+    script.setMulti({});
+    ShopAction action = step();
+    CHECK_STR(action.anchor, kFuseGift);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseToSelect, {367, 330, 0.95f}},
+                      {"mirror/shop/keyword/keyword_bleed", {300, 320, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, "mirror/shop/keyword/keyword_bleed");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kFuseConfirm);
+
+    // Same id at three positions (row-major order 300 -> 500 -> 700).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+    script.setMulti({{gift,
+                      {{700, 300, 0.95f}, {300, 300, 0.95f},
+                       {500, 300, 0.95f}}}});
+    const int expected_x[3] = {300, 500, 700};
+    for (int pick = 0; pick < 3; ++pick) {
+        action = step();
+        CHECK_STR(action.anchor, gift);
+        CHECK_STR(action.action, "tap");
+        CHECK_EQ(action.x, expected_x[pick]);
+    }
+
+    // Three picks are enough to press the fuse button.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseEgoGift, {641, 108, 0.95f}}});
+    script.setMulti({});
+    action = step();
+    CHECK_STR(action.anchor, kFuseEgoGift);
+}
+
+/// Fewer than three selectable gifts: upstream `len(my_list) <= 2` returns.
+/// The FSM must not press Fuse and must leave the panel a bounded way.
+void testFuseTooFewGiftsExits() {
+    const std::string gift =
+        "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}}});
+    script.setMulti({});
+    ShopAction action = step();
+    CHECK_STR(action.anchor, kFuseGift);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseToSelect, {367, 330, 0.95f}},
+                      {"mirror/shop/keyword/keyword_bleed", {300, 320, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, "mirror/shop/keyword/keyword_bleed");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kFuseConfirm);
+
+    // Only two gifts exist; the panel anchor stays visible while dismissing.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    script.setMulti({{gift, {{300, 300, 0.95f}, {500, 300, 0.95f}}}});
+    for (int pick = 0; pick < 2; ++pick) {
+        action = step();
+        CHECK_STR(action.anchor, gift);
+    }
+    script.setMulti({});
+
+    int fuse_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 24; ++tick) {
+        action = step();
+        if (action.anchor == kFuseEgoGift) ++fuse_taps;
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK_EQ(fuse_taps, 0);
+    CHECK(reached_leave);
 }
 
 // ---------------------------------------------------------------------------
@@ -1434,6 +1634,9 @@ int main() {
     testFuseRequiresPanelBeforePicking();
     testFuseMissingButtonBounded();
     testFuseBoundedPass();
+    testFuseKeywordGatedBeforeConfirm();
+    testFusePicksSameGiftThreeTimes();
+    testFuseTooFewGiftsExits();
     testSkillReplaceThreeCoins();
     testSkillReplaceOffsetAndModeSequence();
     testSkillReplaceSuperShopSlots();

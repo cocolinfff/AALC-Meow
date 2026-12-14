@@ -3,7 +3,7 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-// AALC-Android — :app minimal debug harness (M1/M2 vertical slice).
+// AALC-Meow — :app minimal debug harness (M1/M2 vertical slice).
 // This module is intentionally thin: it only drives :ipc-protocol / :daemon over AIDL.
 // Shared Android configuration (SDK levels, Java 17, buildConfig) comes from the root script.
 
@@ -17,7 +17,7 @@ android {
     namespace = "io.github.aalc.android.app"
 
     defaultConfig {
-        applicationId = "io.github.aalc.android"
+        applicationId = "io.github.aalc.meow"
         versionCode = providers.gradleProperty("aalc.versionCode").getOrElse("1").toInt()
         versionName = providers.gradleProperty("aalc.versionName").getOrElse("0.1.0")
     }

@@ -129,7 +129,7 @@ class DisplayBackend(private val context: Context?) {
 
     /**
      * When running inside a Shizuku UserService (shell UID 2000), the Context
-     * provided by Shizuku reports the app's package name (`io.github.aalc.android`),
+     * provided by Shizuku reports the app's package name (`io.github.aalc.meow`),
      * while `DisplayManagerService` validates `packageName` against
      * `Binder.getCallingUid()`. Wrapping the base Context so `getPackageName()`,
      * `getOpPackageName()` and `getAttributionSource()` report `com.android.shell`

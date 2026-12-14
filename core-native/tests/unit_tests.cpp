@@ -4143,16 +4143,49 @@ void testMirrorMapCameraDragUsesUpstreamTiming() {
         CHECK_EQ(bridge.swipes[0].duration_ms, 1500);
     }
 
-    // The drag budget matches upstream `change_times = 5`: the bus never moves
-    // in this script, so exactly five camera drags are issued and no more.
+    // The bus never moves: after a second drag the map is proven pinned at a
+    // scroll edge (the Boss column's right boundary), so dragging stops instead
+    // of burning the rest of upstream's `change_times = 5` budget.
     int drags = 1;
-    for (int tick = 0; tick < 12; ++tick) {
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{offscreen_bus, {}, "", "", 0});
+    CHECK_EQ(decision.state, std::string("MIRROR_MAP_CAMERA"));
+    ++drags;
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{offscreen_bus, {}, "", "", 0});
+    CHECK_EQ(decision.state, std::string("MIRROR_MAP_SCAN"));
+    for (int tick = 0; tick < 4; ++tick) {
         decision = feedScreen(
             script, runner, now_ms, frame, ScriptStep{offscreen_bus, {}, "", "", 0});
-        if (decision.state == "MIRROR_MAP_CAMERA") ++drags;
+        CHECK(decision.state != "MIRROR_MAP_CAMERA");
     }
-    CHECK_EQ(drags, 5);
+    CHECK_EQ(drags, 2);
+    CHECK_EQ(bridge.swipes.size(), std::size_t{2});
     runner.stop();
+
+    // When the map DOES scroll (the bus keeps moving) the cap is still
+    // upstream's `change_times = 5`: five drags, then no more.
+    aalc::test::MockDeviceBridge moving_bridge;
+    aalc::test::RecordingSink moving_sink;
+    aalc::TaskRunner moving_runner(engine, moving_bridge, &moving_sink);
+    moving_runner.setAnchorSource(&script);
+    int64_t moving_ms = 0;
+    moving_runner.setClock([&moving_ms] { return moving_ms; });
+    CHECK(moving_runner.start("mirror_dungeon", config));
+    int moving_drags = 0;
+    for (int tick = 0; tick < 12; ++tick) {
+        // Left 60 px per frame (> the 20 px stall threshold, never in range).
+        const int bus_x = 900 - 60 * tick;
+        const ScriptedAnchors::Screen moving_bus = {
+            {"mirror/road_in_mir/legend_assets", {200, 500, 0.93f}},
+            {"mirror/mybus_default_distance", {bus_x, 200, 0.93f}},
+        };
+        decision = feedScreen(script, moving_runner, moving_ms, frame,
+                              ScriptStep{moving_bus, {}, "", "", 0});
+        if (decision.state == "MIRROR_MAP_CAMERA") ++moving_drags;
+    }
+    CHECK_EQ(moving_drags, 5);
+    moving_runner.stop();
 }
 
 /// No bus on the map page: detections are NEVER tapped (the live-phone
@@ -4287,6 +4320,183 @@ void testMirrorMapThreeRoadGeometryAndRetry() {
     CHECK_EQ(decision.anchor, std::string("mirror/road_in_mir/enter_assets"));
     CHECK_EQ(decision.x, 1000);
     CHECK_EQ(decision.y, 600);
+    runner.stop();
+}
+
+/// The Boss column sits at the map's RIGHT scroll edge: the bus cannot be
+/// dragged to `x < 150*s`, so the camera drags must stop after two no-move
+/// attempts instead of burning all five. The detected `boss_battle` node is one
+/// row off the three fixed road slots, so it must be tapped at its OWN centre -
+/// otherwise every slot misses and the stall watchdog exits the run.
+void testMirrorMapBossAtRightScrollEdge() {
+    AnchorEngine engine(std::string("C:/aalc-test-root"));
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+
+    aalc::TaskConfig config;
+    config.stall_timeout_sec = 180;
+    CHECK(runner.start("mirror_dungeon", config));
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    // Bus pinned at x=640 (the map cannot scroll further right, so the drag to
+    // 40 never moves it). The Boss is at (880,470): dx=240 (adjacent column),
+    // dy=+125 - NOT within the +25/+225/-200 road offsets (370/570/145).
+    const ScriptedAnchors::Screen map = {
+        {"mirror/road_in_mir/legend_assets", {200, 500, 0.93f}},
+        {"mirror/mybus_default_distance", {640, 345, 0.93f}},
+    };
+    const ScriptedAnchors::Multi nodes = {
+        {"mirror/road_in_mir/boss_battle", {{880, 470, 0.93f}}},
+    };
+
+    // Frame 1: first camera drag (upstream's 1500 ms gesture).
+    aalc::TaskStep decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, nodes, "swipe", "", 0});
+    CHECK_EQ(decision.state, std::string("MIRROR_MAP_CAMERA"));
+    CHECK_EQ(decision.swipe_duration_ms, 1500);
+    CHECK_EQ(bridge.swipes.size(), std::size_t{1});
+
+    // Frame 2: the drag did not move the bus -> one more attempt.
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
+    CHECK_EQ(decision.state, std::string("MIRROR_MAP_CAMERA"));
+    CHECK_EQ(bridge.swipes.size(), std::size_t{2});
+
+    // Frame 3: still pinned -> the boundary latch stops dragging and scans.
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
+    CHECK_EQ(decision.state, std::string("MIRROR_MAP_SCAN"));
+    CHECK_EQ(decision.action, std::string("wait"));
+    CHECK_EQ(bridge.swipes.size(), std::size_t{2});  // not the five-drag budget
+
+    // Frame 4: the Boss is tapped at its own centre (not a fixed road slot).
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, nodes, "tap", "", 0});
+    CHECK_EQ(decision.action, std::string("tap"));
+    CHECK_EQ(decision.anchor, std::string("mirror_node"));
+    CHECK_EQ(decision.x, 880);
+    CHECK_EQ(decision.y, 470);
+    CHECK(!tappedAny(bridge, 890, 370));  // fixed mid slot at bus + 500*s
+    CHECK(!tappedAny(bridge, 890, 570));  // fixed down slot
+    CHECK(!tappedAny(bridge, 890, 145));  // fixed up slot
+
+    // Frame 5: `enter_assets` appears -> enter the Boss instead of exiting.
+    const ScriptedAnchors::Screen entered = {
+        {"mirror/road_in_mir/legend_assets", {200, 500, 0.93f}},
+        {"mirror/mybus_default_distance", {640, 345, 0.93f}},
+        {"mirror/road_in_mir/enter_assets", {1000, 600, 0.93f}},
+    };
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{entered, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("mirror/road_in_mir/enter_assets"));
+    CHECK_EQ(decision.x, 1000);
+    CHECK_EQ(decision.y, 600);
+
+    // It never fell back to the lobby-exit / Esc / blank-corner recovery.
+    CHECK_EQ(decision.state, std::string("MIRROR_MAP_ENTER"));
+    CHECK(bridge.keys.empty());
+    CHECK(!tappedAny(bridge, 12, 12));
+    runner.stop();
+}
+
+/// Re-entering the mirror after a run: the entry buttons are NOT toggles and
+/// must not run out of budget (upstream re-clicks them up to 30 times). The
+/// hub's Drive/Window nav sits underneath the Resume dialog, so tapping it (or
+/// the blank-corner / Esc fallback) closes the popup - the live-phone "enter
+/// mirror, immediately cancel" loop.
+void testMirrorReentryResumeNeverCancels() {
+    AnchorEngine engine(std::string("C:/aalc-test-root"));
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+
+    aalc::TaskConfig config;
+    CHECK(runner.start("mirror_dungeon", config));
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    // Spend the entry budget on an earlier run: two `enter_assets` taps (the
+    // old `twice` budget made every later re-entry skip the button).
+    const ScriptedAnchors::Screen hub = {
+        {"mirror/road_to_mir/enter_assets", {1094, 494, 0.93f}},
+    };
+    aalc::TaskStep decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{hub, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("mirror/road_to_mir/enter_assets"));
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{hub, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("mirror/road_to_mir/enter_assets"));
+
+    // Back on the Drive lobby (no entry surface): opening the Drive panel is
+    // legitimate. This is the one and only Drive tap allowed in the test.
+    const ScriptedAnchors::Screen drive = {
+        {"home/drive_assets", {981, 632, 0.93f}},
+        {"home/window_assets", {80, 620, 0.93f}},
+    };
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{drive, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("home/drive_assets"));
+    const auto driveTaps = [&bridge] {
+        int count = 0;
+        for (const auto& tap : bridge.taps) {
+            if (tap.x == 981 && tap.y == 632) ++count;
+        }
+        return count;
+    };
+    CHECK_EQ(driveTaps(), 1);
+
+    // Back on the hub: `enter_assets` + the Drive nav are both visible. The
+    // entry button must be tapped again (fresh budget), never the nav.
+    const ScriptedAnchors::Screen hub_with_nav = {
+        {"mirror/road_to_mir/enter_assets", {1094, 494, 0.93f}},
+        {"home/drive_assets", {981, 632, 0.93f}},
+    };
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{hub_with_nav, {}, "tap", "", 0});
+    CHECK_EQ(decision.action, std::string("tap"));
+    CHECK_EQ(decision.anchor, std::string("mirror/road_to_mir/enter_assets"));
+    CHECK_EQ(decision.x, 1094);
+    CHECK_EQ(driveTaps(), 1);  // the nav under the dialog was NOT clicked
+
+    // The Resume popup is animating in: `resume_assets` is not matched yet.
+    // Keep tapping the entry plate / waiting - never dismiss the dialog.
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{hub_with_nav, {}, "", "", 0});
+    CHECK(decision.action != std::string("key"));
+    CHECK_EQ(driveTaps(), 1);
+    CHECK(!tappedAny(bridge, 12, 12));
+
+    // Resume dialog fully rendered -> Resume is tapped to continue the run.
+    const ScriptedAnchors::Screen resume = {
+        {"mirror/road_to_mir/resume_assets", {640, 398, 0.93f}},
+        {"mirror/road_to_mir/enter_assets", {1094, 494, 0.93f}},
+        {"home/drive_assets", {981, 632, 0.93f}},
+    };
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{resume, {}, "tap", "", 0});
+    CHECK_EQ(decision.action, std::string("tap"));
+    CHECK_EQ(decision.anchor, std::string("mirror/road_to_mir/resume_assets"));
+    CHECK_EQ(decision.x, 640);
+    CHECK_EQ(decision.y, 398);
+
+    // No Esc / blank-corner dismissal was ever injected.
+    CHECK(std::find(bridge.keys.begin(), bridge.keys.end(),
+                    aalc::keys::kEscape) == bridge.keys.end());
+    CHECK(!tappedAny(bridge, 12, 12));
     runner.stop();
 }
 
@@ -5715,6 +5925,10 @@ int main() {
          testMirrorMapNoBusNeverTapsBogusNode},
         {"mirror_map_three_road_geometry_and_retry",
          testMirrorMapThreeRoadGeometryAndRetry},
+        {"mirror_map_boss_at_right_scroll_edge",
+         testMirrorMapBossAtRightScrollEdge},
+        {"mirror_reentry_resume_never_cancels",
+         testMirrorReentryResumeNeverCancels},
         {"mirror_theme_pack_never_injects_combat_key_p",
          testMirrorThemePackNeverInjectsCombatKeyP},
         {"mirror_map_node_tap_does_not_starve_watchdog",
