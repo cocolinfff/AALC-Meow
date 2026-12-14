@@ -5,6 +5,7 @@ name: Sync Upstream AALC Assets & Rules
 # extractor (templates + anchors + theme packs + data-driven rules.json + ONNX models),
 # and publishes `aalc_assets_lite.zip`, `aalc_bundle_full.zip`, and `manifest.json`
 # to the rolling GitHub Release tag `assets-latest` on this repository.
+# Consumed by the AALC-Meow Android app (AssetUpdater / :app packageAalcBundle).
 
 on:
   schedule:
@@ -37,9 +38,18 @@ env:
 jobs:
   sync-assets:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - name: Checkout AALC-Android scripts
+      - name: Checkout AALC-Meow scripts
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Check upstream HEAD vs published manifest
         id: check
@@ -58,8 +68,10 @@ jobs:
           echo "Upstream HEAD: ${UPSTREAM_SHA}"
 
           PUBLISHED_SHA=""
-          if gh release download "${RELEASE_TAG}" -p "manifest.json" -O /tmp/prev_manifest.json 2>/dev/null; then
-            PUBLISHED_SHA=$(python3 -c 'import json; print(json.load(open("/tmp/prev_manifest.json")).get("upstream_commit", ""))' || true)
+          if gh release download "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              -p "manifest.json" -O /tmp/prev_manifest.json 2>/dev/null; then
+            PUBLISHED_SHA=$(python3 -c 'import json; print(json.load(open("/tmp/prev_manifest.json", encoding="utf-8")).get("upstream_commit", ""))' 2>/dev/null || true)
           fi
           echo "Published SHA: ${PUBLISHED_SHA:-<none>}"
 
@@ -70,20 +82,30 @@ jobs:
             echo "Assets already up-to-date with upstream ${UPSTREAM_SHA}; skipping build."
           fi
 
-      - name: Setup Python
-        if: steps.check.outputs.should_build == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Install extractor dependencies
         if: steps.check.outputs.should_build == 'true'
-        run: python -m pip install --upgrade pip pillow numpy pyyaml
-
-      - name: Shallow clone upstream AALC (read-only)
-        if: steps.check.outputs.should_build == 'true'
         run: |
-          git clone --depth 1 "https://github.com/${UPSTREAM_REPO}.git" /tmp/aalc-upstream
+          set -euo pipefail
+          # scripts/extract_aalc_assets.py imports PIL + numpy and optionally yaml;
+          # scripts/build_release_bundle.py uses only the standard library.
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir pillow numpy pyyaml
+
+      - name: Shallow fetch upstream AALC (read-only)
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'HEAD' }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/aalc-upstream
+          if [ "${UPSTREAM_REF}" = "HEAD" ]; then
+            git clone --depth 1 --no-tags "https://github.com/${UPSTREAM_REPO}.git" /tmp/aalc-upstream
+          else
+            git init -q /tmp/aalc-upstream
+            git -C /tmp/aalc-upstream remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+            git -C /tmp/aalc-upstream fetch --depth 1 origin "${UPSTREAM_REF}"
+            git -C /tmp/aalc-upstream checkout -q --detach FETCH_HEAD
+          fi
 
       - name: Cache RapidOCR ONNX models
         if: steps.check.outputs.should_build == 'true'
@@ -100,9 +122,31 @@ jobs:
             --height 720 \
             --out build-assets
 
+      - name: Verify extracted assets and models
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          for f in \
+            build-assets/meta.json \
+            build-assets/assets/anchors.json \
+            build-assets/assets/rules.json \
+            build-assets/assets/theme_pack_list.json \
+            build-assets/models/best.onnx \
+            build-assets/models/ch_PP-OCRv4_det_infer.onnx \
+            build-assets/models/ch_PP-OCRv4_rec_infer.onnx \
+            build-assets/models/ppocr_keys_v1.txt \
+            build-assets/ui/sinner/sinner_01.png \
+            build-assets/ui/sinner/sinner_12.png; do
+            test -s "$f" || { echo "missing or empty: $f" >&2; exit 1; }
+          done
+          ANCHORS=$(python3 -c 'import json; print(len(json.load(open("build-assets/assets/anchors.json", encoding="utf-8"))["anchors"]))')
+          echo "Verified asset bundle: ${ANCHORS} anchors/crops; models:"
+          ls -l build-assets/models
+
       - name: Build lite + full bundles and manifest.json
         if: steps.check.outputs.should_build == 'true'
         run: |
+          set -euo pipefail
           BASE_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
           python scripts/build_release_bundle.py \
             --src build-assets \
@@ -120,22 +164,26 @@ jobs:
           SHORT_SHA="${{ steps.check.outputs.upstream_sha }}"
           SHORT_SHA="${SHORT_SHA:0:10}"
           NOTES="Auto-extracted runtime assets & data-driven rules from \`${UPSTREAM_REPO}@${SHORT_SHA}\`.\n\n- **Lite hot-update (~3 MB)**: templates, anchors, theme packs, \`rules.json\`, sinner portraits\n- **Full bundle (~24 MB)**: lite + \`best.onnx\` + RapidOCR PP-OCRv4 models\n- **Manifest**: \`manifest.json\`"
+          TITLE="AALC-Meow Assets & Rules (${SHORT_SHA})"
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               dist-assets/aalc_assets_lite.zip \
               dist-assets/aalc_bundle_full.zip \
               dist-assets/manifest.json \
               --clobber
             gh release edit "${RELEASE_TAG}" \
-              --title "AALC Assets & Rules (${SHORT_SHA})" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TITLE}" \
               --notes "$(printf '%b' "${NOTES}")"
           else
             gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               dist-assets/aalc_assets_lite.zip \
               dist-assets/aalc_bundle_full.zip \
               dist-assets/manifest.json \
-              --title "AALC Assets & Rules (${SHORT_SHA})" \
+              --title "${TITLE}" \
               --notes "$(printf '%b' "${NOTES}")" \
               --prerelease
           fi

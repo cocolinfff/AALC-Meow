@@ -1,0 +1,328 @@
+name: Release AALC-Meow APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<version_name>)"
+        required: false
+        default: ""
+        type: string
+      version_name:
+        description: "Android versionName (defaults to tag without leading v, else 0.1.0)"
+        required: false
+        default: ""
+        type: string
+      version_code:
+        description: "Android versionCode integer (defaults to github.run_number)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: "KIYI671/AhabAssistantLimbusCompany"
+  ANDROID_PLATFORM_PKG: "platforms;android-35"
+  ANDROID_BUILD_TOOLS_PKG: "build-tools;35.0.0"
+  ANDROID_NDK_PKG: "ndk;27.0.12077973"
+  ANDROID_CMAKE_PKG: "cmake;3.22.1"
+
+jobs:
+  release:
+    name: Build & publish AALC-Meow APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout AALC-Meow
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag and version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name || '' }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code || '' }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+            VERSION_NAME="${INPUT_VERSION_NAME}"
+            VERSION_CODE="${INPUT_VERSION_CODE}"
+          else
+            TAG=""
+            VERSION_NAME=""
+            VERSION_CODE=""
+            if [ "${REF_TYPE}" = "tag" ]; then
+              TAG="${REF_NAME}"
+            fi
+          fi
+
+          if [ -z "${TAG}" ] && [ -n "${VERSION_NAME}" ]; then
+            TAG="v${VERSION_NAME}"
+          fi
+          if [ -z "${VERSION_NAME}" ] && [ -n "${TAG}" ]; then
+            VERSION_NAME="${TAG#v}"
+          fi
+          if [ -z "${VERSION_NAME}" ]; then
+            VERSION_NAME="0.1.0"
+          fi
+          if [ -z "${TAG}" ]; then
+            TAG="v${VERSION_NAME}"
+          fi
+          if [ -z "${VERSION_CODE}" ]; then
+            VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          fi
+
+          case "${VERSION_CODE}" in
+            ''|*[!0-9]*)
+              echo "version_code must be a positive integer, got '${VERSION_CODE}'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${VERSION_CODE}" -le 0 ]; then
+            echo "version_code must be > 0, got '${VERSION_CODE}'" >&2
+            exit 1
+          fi
+          case "${VERSION_NAME}" in
+            ''|*[!A-Za-z0-9._+-]*)
+              echo "version_name contains unsupported characters: '${VERSION_NAME}'" >&2
+              exit 1
+              ;;
+          esac
+          case "${TAG}" in
+            ''|*[!A-Za-z0-9._/+-]*)
+              echo "tag contains unsupported characters: '${TAG}'" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Building AALC-Meow ${VERSION_NAME} (versionCode ${VERSION_CODE}) for tag ${TAG}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages (platform 35, build-tools 35.0.0, NDK 27, CMake 3.22.1)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "${ANDROID_PLATFORM_PKG}" \
+            "${ANDROID_BUILD_TOOLS_PKG}" \
+            "${ANDROID_NDK_PKG}" \
+            "${ANDROID_CMAKE_PKG}"
+
+      - name: Setup Python (asset preparation / extraction fallback)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # build-assets/ is gitignored. :app:packageAalcBundle reads
+      # build-assets/{assets,models,ui}/** + meta.json and emits
+      # app/build/generated/aalcAssets/aalc_bundle.zip. aalc_bundle_full.zip
+      # has those same paths at its zip root, so unzip -d build-assets matches.
+      - name: Prepare build-assets (release bundle or upstream extract fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf build-assets /tmp/aalc-assets-dl
+          mkdir -p build-assets /tmp/aalc-assets-dl
+          if gh release download assets-latest \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern aalc_bundle_full.zip \
+              --dir /tmp/aalc-assets-dl 2>/dev/null \
+             && unzip -q /tmp/aalc-assets-dl/aalc_bundle_full.zip -d build-assets \
+             && test -s build-assets/meta.json \
+             && test -s build-assets/assets/anchors.json \
+             && test -s build-assets/models/best.onnx \
+             && test -s build-assets/models/ch_PP-OCRv4_det_infer.onnx \
+             && test -s build-assets/models/ch_PP-OCRv4_rec_infer.onnx \
+             && test -s build-assets/models/ppocr_keys_v1.txt \
+             && test -s build-assets/ui/sinner/sinner_01.png; then
+            echo "Using published aalc_bundle_full.zip from assets-latest"
+          else
+            echo "assets-latest bundle unavailable or incomplete; extracting fresh assets from upstream"
+            rm -rf build-assets /tmp/aalc-upstream
+            mkdir -p build-assets
+            python -m pip install --upgrade pip
+            python -m pip install --no-cache-dir pillow numpy pyyaml
+            git clone --depth 1 --no-tags "https://github.com/${UPSTREAM_REPO}.git" /tmp/aalc-upstream
+            python scripts/extract_aalc_assets.py \
+              --upstream /tmp/aalc-upstream \
+              --height 720 \
+              --out build-assets
+          fi
+          test -s build-assets/meta.json
+          test -s build-assets/assets/anchors.json
+          test -s build-assets/models/best.onnx
+          test -s build-assets/ui/sinner/sinner_01.png
+          echo "build-assets ready: $(du -sh build-assets | cut -f1)"
+
+      - name: Build debug APK (debug-signed, installable on arm64 phones)
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :app:packageAalcBundle :app:assembleDebug \
+            "-Paalc.versionName=${VERSION_NAME}" \
+            "-Paalc.versionCode=${VERSION_CODE}" \
+            --stacktrace
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "dist/AALC-Meow-${VERSION_NAME}-arm64-v8a-debug.apk"
+          test -s "dist/AALC-Meow-${VERSION_NAME}-arm64-v8a-debug.apk"
+
+      - name: Check signing secrets
+        id: signing
+        env:
+          AALC_KEYSTORE_B64: ${{ secrets.AALC_KEYSTORE_B64 }}
+          AALC_KEYSTORE_PASSWORD: ${{ secrets.AALC_KEYSTORE_PASSWORD }}
+          AALC_KEY_ALIAS: ${{ secrets.AALC_KEY_ALIAS }}
+          AALC_KEY_PASSWORD: ${{ secrets.AALC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${AALC_KEYSTORE_B64}" ] \
+             && [ -n "${AALC_KEYSTORE_PASSWORD}" ] \
+             && [ -n "${AALC_KEY_ALIAS}" ] \
+             && [ -n "${AALC_KEY_PASSWORD}" ]; then
+            echo "has_signing_key=true" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets detected; a signed release APK will also be built."
+          else
+            echo "has_signing_key=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Signing secrets (AALC_KEYSTORE_B64/AALC_KEYSTORE_PASSWORD/AALC_KEY_ALIAS/AALC_KEY_PASSWORD) not configured; publishing debug-signed APK only."
+          fi
+
+      # app/build.gradle.kts has no signingConfigs.release, so :app:assembleRelease
+      # produces app-release-unsigned.apk. Zipalign + apksigner it ourselves when
+      # the keystore secrets are configured.
+      - name: Build and sign release APK
+        if: steps.signing.outputs.has_signing_key == 'true'
+        env:
+          AALC_KEYSTORE_B64: ${{ secrets.AALC_KEYSTORE_B64 }}
+          AALC_KEYSTORE_PASSWORD: ${{ secrets.AALC_KEYSTORE_PASSWORD }}
+          AALC_KEY_ALIAS: ${{ secrets.AALC_KEY_ALIAS }}
+          AALC_KEY_PASSWORD: ${{ secrets.AALC_KEY_PASSWORD }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="${RUNNER_TEMP}/aalc-release.keystore"
+          trap 'rm -f "${KEYSTORE}"' EXIT
+          printf '%s' "${AALC_KEYSTORE_B64}" | base64 --decode > "${KEYSTORE}"
+          test -s "${KEYSTORE}"
+
+          ./gradlew :app:assembleRelease \
+            "-Paalc.versionName=${VERSION_NAME}" \
+            "-Paalc.versionCode=${VERSION_CODE}" \
+            --stacktrace
+
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "${UNSIGNED}"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          BUILD_TOOLS_DIR="${SDK_ROOT}/build-tools/35.0.0"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          test -x "${ZIPALIGN}"
+          test -x "${APKSIGNER}"
+
+          ALIGNED="${RUNNER_TEMP}/app-release-aligned.apk"
+          SIGNED="dist/AALC-Meow-${VERSION_NAME}-arm64-v8a.apk"
+          "${ZIPALIGN}" -f -p 4 "${UNSIGNED}" "${ALIGNED}"
+          "${APKSIGNER}" sign \
+            --ks "${KEYSTORE}" \
+            --ks-key-alias "${AALC_KEY_ALIAS}" \
+            --ks-pass env:AALC_KEYSTORE_PASSWORD \
+            --key-pass env:AALC_KEY_PASSWORD \
+            --out "${SIGNED}" \
+            "${ALIGNED}"
+          "${APKSIGNER}" verify --verbose "${SIGNED}"
+          test -s "${SIGNED}"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload APK workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aalc-meow-${{ steps.version.outputs.version_name }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish or update GitHub Release (${{ steps.version.outputs.tag }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          TITLE="AALC-Meow v${VERSION_NAME} (${VERSION_CODE})"
+          TAG_EXISTS=false
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            TAG_EXISTS=true
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber"
+            gh release upload "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              dist/*.apk dist/SHA256SUMS.txt \
+              --clobber
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TITLE}"
+          elif [ "${TAG_EXISTS}" = "true" ]; then
+            echo "Creating release ${TAG} for existing tag"
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              dist/*.apk dist/SHA256SUMS.txt \
+              --title "${TITLE}" \
+              --generate-notes \
+              --verify-tag
+          else
+            echo "Creating tag ${TAG} at ${GITHUB_SHA} and release"
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              dist/*.apk dist/SHA256SUMS.txt \
+              --title "${TITLE}" \
+              --generate-notes \
+              --target "${GITHUB_SHA}"
+          fi

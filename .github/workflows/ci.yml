@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: "KIYI671/AhabAssistantLimbusCompany"
+  ANDROID_PLATFORM_PKG: "platforms;android-35"
+  ANDROID_BUILD_TOOLS_PKG: "build-tools;35.0.0"
+  ANDROID_NDK_PKG: "ndk;27.0.12077973"
+  ANDROID_CMAKE_PKG: "cmake;3.22.1"
+
+jobs:
+  native-host:
+    name: Native host C++20 tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout AALC-Meow
+        uses: actions/checkout@v4
+
+      - name: Setup Python (asset preparation / extraction fallback)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # core-native's CTest suite reads the generated build-assets tree
+      # (anchors.json, theme_pack_list.json, rules.json, sprites). Prefer the
+      # published full bundle from the rolling assets-latest release; fall back
+      # to extracting upstream AALC when no release exists yet.
+      - name: Prepare build-assets (release bundle or upstream extract fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf build-assets /tmp/aalc-assets-dl
+          mkdir -p build-assets /tmp/aalc-assets-dl
+          if gh release download assets-latest \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern aalc_bundle_full.zip \
+              --dir /tmp/aalc-assets-dl 2>/dev/null \
+             && unzip -q /tmp/aalc-assets-dl/aalc_bundle_full.zip -d build-assets \
+             && test -s build-assets/meta.json \
+             && test -s build-assets/assets/anchors.json \
+             && test -s build-assets/models/best.onnx \
+             && test -s build-assets/models/ch_PP-OCRv4_det_infer.onnx \
+             && test -s build-assets/models/ch_PP-OCRv4_rec_infer.onnx \
+             && test -s build-assets/models/ppocr_keys_v1.txt; then
+            echo "Using published aalc_bundle_full.zip from assets-latest"
+          else
+            echo "assets-latest bundle unavailable or incomplete; extracting fresh assets from upstream"
+            rm -rf build-assets /tmp/aalc-upstream
+            mkdir -p build-assets
+            python -m pip install --upgrade pip
+            python -m pip install --no-cache-dir pillow numpy pyyaml
+            git clone --depth 1 --no-tags "https://github.com/${UPSTREAM_REPO}.git" /tmp/aalc-upstream
+            python scripts/extract_aalc_assets.py \
+              --upstream /tmp/aalc-upstream \
+              --height 720 \
+              --out build-assets
+          fi
+          test -s build-assets/meta.json
+          test -s build-assets/assets/anchors.json
+          test -s build-assets/assets/theme_pack_list.json
+          test -s build-assets/assets/rules.json
+          test -s build-assets/models/best.onnx
+          test -s build-assets/models/ch_PP-OCRv4_det_infer.onnx
+          test -s build-assets/models/ch_PP-OCRv4_rec_infer.onnx
+          test -s build-assets/models/ppocr_keys_v1.txt
+          test -s build-assets/ui/sinner/sinner_01.png
+          echo "build-assets ready: $(du -sh build-assets | cut -f1)"
+
+      - name: Install host native build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libopencv-dev
+
+      - name: Configure native host build (C++20, Ninja, OpenCV)
+        run: |
+          set -euo pipefail
+          # CMakeLists.txt's host branch only enables AALC_WITH_OPENCV when
+          # AALC_OPENCV_DIR points at a prefix containing OpenCVConfig.cmake
+          # (Debian/Ubuntu: /usr/lib/<multiarch>/cmake/opencv4).
+          OPENCV_CONFIG="$(find /usr -name OpenCVConfig.cmake 2>/dev/null | head -n 1)"
+          if [ -z "${OPENCV_CONFIG}" ]; then
+            echo "OpenCVConfig.cmake not found (is libopencv-dev installed?)" >&2
+            exit 1
+          fi
+          OPENCV_DIR="$(dirname "${OPENCV_CONFIG}")"
+          echo "Using OPENCV_DIR=${OPENCV_DIR}"
+          cmake -S core-native -B core-native/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DAALC_BUILD_TESTS=ON \
+            -DAALC_OPENCV_DIR="${OPENCV_DIR}"
+
+      - name: Build native host targets
+        run: cmake --build core-native/build --parallel
+
+      - name: Run CTest suite (aalc_unit_tests, aalc_shop_tests, aalc_smoke_demo)
+        run: ctest --test-dir core-native/build --output-on-failure
+
+  android:
+    name: Android build (arm64-v8a debug APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout AALC-Meow
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages (platform 35, build-tools 35.0.0, NDK 27, CMake 3.22.1)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "${ANDROID_PLATFORM_PKG}" \
+            "${ANDROID_BUILD_TOOLS_PKG}" \
+            "${ANDROID_NDK_PKG}" \
+            "${ANDROID_CMAKE_PKG}"
+
+      - name: Setup Python (asset preparation / extraction fallback)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # build-assets/ is gitignored. :app:packageAalcBundle packs
+      # assets/**, models/**, ui/**, meta.json from build-assets/ into
+      # app/build/generated/aalcAssets/aalc_bundle.zip. Prefer the published
+      # aalc_bundle_full.zip (its zip root is assets/, models/, ui/, meta.json),
+      # otherwise extract from upstream.
+      - name: Prepare build-assets (release bundle or upstream extract fallback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf build-assets /tmp/aalc-assets-dl
+          mkdir -p build-assets /tmp/aalc-assets-dl
+          if gh release download assets-latest \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern aalc_bundle_full.zip \
+              --dir /tmp/aalc-assets-dl 2>/dev/null \
+             && unzip -q /tmp/aalc-assets-dl/aalc_bundle_full.zip -d build-assets \
+             && test -s build-assets/meta.json \
+             && test -s build-assets/assets/anchors.json \
+             && test -s build-assets/models/best.onnx \
+             && test -s build-assets/models/ch_PP-OCRv4_det_infer.onnx \
+             && test -s build-assets/models/ch_PP-OCRv4_rec_infer.onnx \
+             && test -s build-assets/models/ppocr_keys_v1.txt \
+             && test -s build-assets/ui/sinner/sinner_01.png; then
+            echo "Using published aalc_bundle_full.zip from assets-latest"
+          else
+            echo "assets-latest bundle unavailable or incomplete; extracting fresh assets from upstream"
+            rm -rf build-assets /tmp/aalc-upstream
+            mkdir -p build-assets
+            python -m pip install --upgrade pip
+            python -m pip install --no-cache-dir pillow numpy pyyaml
+            git clone --depth 1 --no-tags "https://github.com/${UPSTREAM_REPO}.git" /tmp/aalc-upstream
+            python scripts/extract_aalc_assets.py \
+              --upstream /tmp/aalc-upstream \
+              --height 720 \
+              --out build-assets
+          fi
+          test -s build-assets/meta.json
+          test -s build-assets/assets/anchors.json
+          test -s build-assets/models/best.onnx
+          test -s build-assets/ui/sinner/sinner_01.png
+          echo "build-assets ready: $(du -sh build-assets | cut -f1)"
+
+      - name: Build debug APK
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :app:packageAalcBundle :app:assembleDebug --stacktrace
+
+      - name: Verify packaged assets and APK contents
+        run: |
+          set -euo pipefail
+          test -s app/build/generated/aalcAssets/aalc_bundle.zip
+          test -s app/build/generated/aalcAssets/aalc_bundle.sha256
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "${APK}"
+          echo "APK size: $(du -h "${APK}" | cut -f1)"
+          unzip -l "${APK}" | grep -q "assets/aalc_bundle.zip"
+          unzip -l "${APK}" | grep -q "lib/arm64-v8a/libaalc_core.so"
+          unzip -l "${APK}" | grep -q "lib/arm64-v8a/libopencv_java4.so"
+          unzip -l "${APK}" | grep -q "lib/arm64-v8a/libonnxruntime.so"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aalc-meow-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
