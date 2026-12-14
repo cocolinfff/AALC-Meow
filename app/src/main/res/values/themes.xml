@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose draws the whole UI; the platform theme provides the pre-draw window shell. -->
+    <style name="Theme.AalcDebug" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/aalc_window_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <color name="aalc_window_bg">#F7F5F0</color>
+</resources>

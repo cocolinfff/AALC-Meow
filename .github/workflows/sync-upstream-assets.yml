@@ -1,0 +1,141 @@
+name: Sync Upstream AALC Assets & Rules
+
+# Single-repository rolling asset publisher — no extra sub-repository required.
+# Checks KIYI671/AhabAssistantLimbusCompany for new commits, runs our non-destructive
+# extractor (templates + anchors + theme packs + data-driven rules.json + ONNX models),
+# and publishes `aalc_assets_lite.zip`, `aalc_bundle_full.zip`, and `manifest.json`
+# to the rolling GitHub Release tag `assets-latest` on this repository.
+
+on:
+  schedule:
+    # Check upstream every 6 hours (minute 17 avoids top-of-hour runner contention).
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild even if upstream HEAD commit is unchanged"
+        required: false
+        default: false
+        type: boolean
+      upstream_ref:
+        description: "Upstream branch/tag/commit to track (default: HEAD)"
+        required: false
+        default: "HEAD"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-assets
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: "KIYI671/AhabAssistantLimbusCompany"
+  RELEASE_TAG: "assets-latest"
+
+jobs:
+  sync-assets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout AALC-Android scripts
+        uses: actions/checkout@v4
+
+      - name: Check upstream HEAD vs published manifest
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'HEAD' }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "${UPSTREAM_REF}" | awk 'NR==1 {print $1}')
+          if [ -z "${UPSTREAM_SHA}" ]; then
+            echo "Failed to resolve upstream ref ${UPSTREAM_REF}" >&2
+            exit 1
+          fi
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Upstream HEAD: ${UPSTREAM_SHA}"
+
+          PUBLISHED_SHA=""
+          if gh release download "${RELEASE_TAG}" -p "manifest.json" -O /tmp/prev_manifest.json 2>/dev/null; then
+            PUBLISHED_SHA=$(python3 -c 'import json; print(json.load(open("/tmp/prev_manifest.json")).get("upstream_commit", ""))' || true)
+          fi
+          echo "Published SHA: ${PUBLISHED_SHA:-<none>}"
+
+          if [ "${FORCE}" = "true" ] || [ "${UPSTREAM_SHA}" != "${PUBLISHED_SHA}" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Assets already up-to-date with upstream ${UPSTREAM_SHA}; skipping build."
+          fi
+
+      - name: Setup Python
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install extractor dependencies
+        if: steps.check.outputs.should_build == 'true'
+        run: python -m pip install --upgrade pip pillow numpy pyyaml
+
+      - name: Shallow clone upstream AALC (read-only)
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          git clone --depth 1 "https://github.com/${UPSTREAM_REPO}.git" /tmp/aalc-upstream
+
+      - name: Cache RapidOCR ONNX models
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: build-assets/models
+          key: aalc-rapidocr-ppocrv4-v1
+
+      - name: Extract templates, theme packs, rules.json, portraits & models
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          python scripts/extract_aalc_assets.py \
+            --upstream /tmp/aalc-upstream \
+            --height 720 \
+            --out build-assets
+
+      - name: Build lite + full bundles and manifest.json
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          BASE_URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          python scripts/build_release_bundle.py \
+            --src build-assets \
+            --out dist-assets \
+            --base-url "${BASE_URL}" \
+            --upstream-repo "${UPSTREAM_REPO}"
+          cat dist-assets/manifest.json
+
+      - name: Publish rolling release (${{ env.RELEASE_TAG }})
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${{ steps.check.outputs.upstream_sha }}"
+          SHORT_SHA="${SHORT_SHA:0:10}"
+          NOTES="Auto-extracted runtime assets & data-driven rules from \`${UPSTREAM_REPO}@${SHORT_SHA}\`.\n\n- **Lite hot-update (~3 MB)**: templates, anchors, theme packs, \`rules.json\`, sinner portraits\n- **Full bundle (~24 MB)**: lite + \`best.onnx\` + RapidOCR PP-OCRv4 models\n- **Manifest**: \`manifest.json\`"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" \
+              dist-assets/aalc_assets_lite.zip \
+              dist-assets/aalc_bundle_full.zip \
+              dist-assets/manifest.json \
+              --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "AALC Assets & Rules (${SHORT_SHA})" \
+              --notes "$(printf '%b' "${NOTES}")"
+          else
+            gh release create "${RELEASE_TAG}" \
+              dist-assets/aalc_assets_lite.zip \
+              dist-assets/aalc_bundle_full.zip \
+              dist-assets/manifest.json \
+              --title "AALC Assets & Rules (${SHORT_SHA})" \
+              --notes "$(printf '%b' "${NOTES}")" \
+              --prerelease
+          fi

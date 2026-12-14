@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AALC-Android native core library.
+     The module ships only the JNI library and its Kotlin wrapper; no
+     components, permissions or activities are declared here. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

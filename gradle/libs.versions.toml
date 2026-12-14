@@ -1,0 +1,85 @@
+# AALC-Android — Gradle version catalog (RFC-001).
+# Aliases in [plugins] and [libraries] are a cross-module contract.
+# Do not rename existing aliases; add new ones at the end of their section.
+
+[versions]
+# Build toolchain
+agp = "8.7.3"
+# Pinned to the locally installed package; AGP 8.7 otherwise defaults to 34.0.0.
+buildTools = "35.0.0"
+kotlin = "2.0.21"
+java = "17"
+jvmTarget = "17"
+compileSdk = "35"
+minSdk = "28"
+targetSdk = "35"
+
+# AndroidX / Compose
+coreKtx = "1.15.0"
+lifecycle = "2.8.7"
+activityCompose = "1.9.3"
+composeBom = "2024.12.01"
+navigationCompose = "2.8.5"
+
+# Kotlin libraries
+kotlinxCoroutines = "1.9.0"
+kotlinxSerialization = "1.7.3"
+
+# Privileged execution / system integration (Shizuku-only: no libsu/root path)
+shizuku = "13.1.5"
+hiddenApiBypass = "4.3"
+
+# Native vision / inference (RFC-001 §7)
+# Real OpenCV 4 shipped as an AAR with Prefab module "opencv_java4".
+opencv = "4.10.0"
+# Real ONNX Runtime Mobile (AAR ships headers/ + jni/<abi>/libonnxruntime.so).
+onnxruntime = "1.20.0"
+
+# Testing
+junit = "4.13.2"
+androidxJunit = "1.2.1"
+espresso = "3.6.1"
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+
+[libraries]
+# --- AndroidX core -------------------------------------------------------
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+
+# --- Lifecycle / ViewModel ----------------------------------------------
+androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle" }
+androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+
+# --- Activity / Compose --------------------------------------------------
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
+androidx-compose-ui = { module = "androidx.compose.ui:ui" }
+androidx-compose-ui-graphics = { module = "androidx.compose.ui:ui-graphics" }
+androidx-compose-ui-tooling = { module = "androidx.compose.ui:ui-tooling" }
+androidx-compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+androidx-compose-material3 = { module = "androidx.compose.material3:material3" }
+androidx-compose-material-icons-extended = { module = "androidx.compose.material:material-icons-extended" }
+androidx-navigation-compose = { module = "androidx.navigation:navigation-compose", version.ref = "navigationCompose" }
+
+# --- Kotlin runtime ------------------------------------------------------
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
+
+# --- Native vision / inference (consumed by :core-native) -------------------
+opencv = { module = "org.opencv:opencv", version.ref = "opencv" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
+
+# --- Privileged execution: Shizuku / hidden API bypass --------------------
+shizuku-api = { module = "dev.rikka.shizuku:api", version.ref = "shizuku" }
+shizuku-provider = { module = "dev.rikka.shizuku:provider", version.ref = "shizuku" }
+hiddenapibypass = { module = "org.lsposed.hiddenapibypass:hiddenapibypass", version.ref = "hiddenApiBypass" }
+
+# --- Testing --------------------------------------------------------------
+junit = { module = "junit:junit", version.ref = "junit" }
+androidx-junit = { module = "androidx.test.ext:junit", version.ref = "androidxJunit" }
+androidx-espresso-core = { module = "androidx.test.espresso:espresso-core", version.ref = "espresso" }

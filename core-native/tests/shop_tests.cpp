@@ -1,0 +1,1446 @@
+// AALC-Android — standalone host tests for the Mirror Dungeon shop FSM.
+//
+// Separate CTest executable (registered in Wave 2B), so this file carries its own
+// `main()` and never collides with `unit_tests.cpp`. Drives
+// `MirrorShopController` through the same `TaskAnchorSource` seam the task
+// runner uses, plus the `ShopOcrSource` seam for the money OCR.
+
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "aalc/aalc_anchor_engine.hpp"
+#include "aalc/mirror_shop.hpp"
+#include "aalc/task_flow.hpp"
+
+namespace {
+
+using aalc::AnchorEngine;
+using aalc::AnchorMatch;
+using aalc::FrameView;
+using aalc::MirrorShopController;
+using aalc::MirrorTeamConfig;
+using aalc::ShopAction;
+using aalc::ShopOcrSource;
+using aalc::TaskAnchorSource;
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        ++g_checks;                                                          \
+        if (!(cond)) {                                                       \
+            std::fprintf(stderr, "  FAIL %s:%d  %s\n", __FILE__, __LINE__,   \
+                         #cond);                                             \
+            ++g_failures;                                                    \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_EQ(a, b)                                                       \
+    do {                                                                     \
+        ++g_checks;                                                          \
+        if (!((a) == (b))) {                                                 \
+            std::fprintf(stderr, "  FAIL %s:%d  %s == %s\n", __FILE__,       \
+                         __LINE__, #a, #b);                                  \
+            ++g_failures;                                                    \
+        }                                                                    \
+    } while (0)
+
+#define CHECK_STR(a, b)                                                      \
+    do {                                                                     \
+        ++g_checks;                                                          \
+        if ((a) != (b)) {                                                    \
+            std::fprintf(stderr, "  FAIL %s:%d  \"%s\" != \"%s\"\n", __FILE__, \
+                         __LINE__, std::string(a).c_str(),                    \
+                         std::string(b).c_str());                            \
+            ++g_failures;                                                    \
+        }                                                                    \
+    } while (0)
+
+/// Scripted anchor source: an id matches only while the current "screen" lists
+/// it, exactly like the task runner's unit-test seam.
+class ScriptedAnchors final : public TaskAnchorSource {
+public:
+    struct Spot {
+        int x;
+        int y;
+        float score;
+    };
+    using Screen = std::map<std::string, Spot>;
+    using Multi = std::map<std::string, std::vector<Spot>>;
+
+    void setScreen(Screen screen) { screen_ = std::move(screen); }
+    void setMulti(Multi multi) { multi_ = std::move(multi); }
+
+    [[nodiscard]] AnchorMatch match(const std::string& id) const override {
+        AnchorMatch result;
+        const auto it = screen_.find(id);
+        if (it == screen_.end()) {
+            result.error = "not on this screen";
+            return result;
+        }
+        result.score = it->second.score;
+        result.matched = true;
+        result.match_x = it->second.x;
+        result.match_y = it->second.y;
+        result.tap_x = it->second.x;
+        result.tap_y = it->second.y;
+        return result;
+    }
+
+    [[nodiscard]] std::vector<AnchorMatch> matchAll(
+        const std::string& id) const override {
+        std::vector<AnchorMatch> hits;
+        const auto it = multi_.find(id);
+        if (it == multi_.end()) return hits;
+        for (const Spot& spot : it->second) {
+            AnchorMatch hit;
+            hit.score = spot.score;
+            hit.matched = true;
+            hit.match_x = spot.x;
+            hit.match_y = spot.y;
+            hit.tap_x = spot.x;
+            hit.tap_y = spot.y;
+            hits.push_back(hit);
+        }
+        return hits;
+    }
+
+private:
+    Screen screen_;
+    Multi multi_;
+};
+
+/// Scripted money OCR: what `runOcr` would answer for each bbox id.
+class ScriptedOcr final : public ShopOcrSource {
+public:
+    mutable std::map<std::string, std::string> values;
+
+    [[nodiscard]] std::string ocrJson(std::string_view id) const override {
+        const auto it = values.find(std::string(id));
+        return it == values.end() ? std::string() : it->second;
+    }
+
+    static std::string money(int value) {
+        return "{\"ok\":true,\"lines\":[{\"text\":\"" + std::to_string(value) +
+               "\",\"score\":0.98,\"box\":[0,0,1,1]}]}";
+    }
+};
+
+const FrameView& flatFrame() {
+    static std::vector<uint8_t> rgba;
+    static FrameView frame;
+    if (rgba.empty()) {
+        rgba.assign(static_cast<std::size_t>(1280) * 720 * 4, 96);
+        frame.rgba_data = rgba.data();
+        frame.width = 1280;
+        frame.height = 720;
+        frame.stride = 1280 * 4;
+        frame.timestamp_ms = 1;
+    }
+    return frame;
+}
+
+constexpr const char* kShopCoins = "mirror/shop/shop_coins_assets";
+constexpr const char* kHealAll = "mirror/shop/heal_sinner/heal_all_sinner_assets";
+constexpr const char* kHealReturn =
+    "mirror/shop/heal_sinner/heal_sinner_return_assets";
+constexpr const char* kBuyMust = "mirror/shop/must_purchase/carmilla";
+constexpr const char* kPurchase = "mirror/shop/purchase_assets";
+constexpr const char* kEgoConfirm = "mirror/road_in_mir/ego_gift_get_confirm_assets";
+constexpr const char* kLeave = "mirror/shop/leave_assets";
+constexpr const char* kLeaveConfirm = "mirror/shop/leave_shop_confirm_assets";
+constexpr const char* kReturn = "mirror/shop/return_assets";
+constexpr const char* kFuseGift = "mirror/shop/fuse_gift_assets";
+constexpr const char* kFuseToSelect = "mirror/shop/fuse_to_select_keyword_assets";
+constexpr const char* kFuseConfirm = "mirror/shop/fuse_gift_confirm_assets";
+constexpr const char* kFuseNinety = "mirror/shop/fuse_90%_assets";
+constexpr const char* kFuseEgoGift = "mirror/shop/fuse_ego_gift_assets";
+constexpr const char* kFuseLabel = "mirror/shop/fuse_label";
+
+// ---------------------------------------------------------------------------
+// rules.json loader against the real build-assets tree
+// ---------------------------------------------------------------------------
+
+void testRulesLoading() {
+    const std::string dir = "C:/Users/16049/.t3/projects/aalc-moew/build-assets";
+    const aalc::ShopRules rules = aalc::ShopRules::loadFromDir(dir);
+    CHECK(rules.loaded_from_file);
+    CHECK_EQ(rules.must_purchase.size(), std::size_t{5});
+    CHECK_EQ(rules.must_be_abandoned.size(), std::size_t{19});
+    CHECK_EQ(rules.fusion_result.size(), std::size_t{31});
+    if (!rules.must_purchase.empty()) {
+        CHECK_STR(rules.must_purchase.front(), "mirror/shop/must_purchase/carmilla");
+        CHECK_STR(rules.must_purchase.back(),
+                  "mirror/shop/must_purchase/piece_of_relationship");
+    }
+    if (rules.must_be_abandoned.size() >= 2) {
+        CHECK_STR(rules.must_be_abandoned[0],
+                  "mirror/shop/must_be_abandoned/leave0_fragment1");
+        CHECK_STR(rules.must_be_abandoned[1],
+                  "mirror/shop/must_be_abandoned/leave0_fragment2");
+    }
+    if (!rules.fusion_result.empty()) {
+        CHECK_STR(rules.fusion_result.front(), "mirror/shop/fusion_result/bleed_1");
+    }
+
+    // Missing directory keeps the safe empty defaults.
+    const aalc::ShopRules missing =
+        aalc::ShopRules::loadFromDir("C:/definitely/not/a/real/dir");
+    CHECK(!missing.loaded_from_file);
+    CHECK(missing.must_purchase.empty());
+    CHECK(missing.must_be_abandoned.empty());
+    CHECK(missing.fusion_result.empty());
+}
+
+// ---------------------------------------------------------------------------
+// parseShopCostFromOcr
+// ---------------------------------------------------------------------------
+
+void testParseShopCost() {
+    using aalc::parseShopCostFromOcr;
+
+    auto lines = [](const std::string& text) {
+        return "{\"ok\":true,\"lines\":[{\"text\":\"" + text +
+               "\",\"score\":0.95,\"box\":[0,0,10,10]}]}";
+    };
+
+    CHECK_EQ(parseShopCostFromOcr(lines("305")), 305);
+    CHECK_EQ(parseShopCostFromOcr(lines("3O5")), 305);   // O -> 0
+    CHECK_EQ(parseShopCostFromOcr(lines("l20")), 120);   // l -> 1
+    CHECK_EQ(parseShopCostFromOcr(lines("I23")), 123);   // I -> 1
+    CHECK_EQ(parseShopCostFromOcr(lines("ZS")), 25);     // Z->2, S->5
+    CHECK_EQ(parseShopCostFromOcr(lines("G0")), 60);     // G -> 6
+    CHECK_EQ(parseShopCostFromOcr(lines("B8")), 88);     // B -> 8
+    CHECK_EQ(parseShopCostFromOcr(lines("1,234")), 1234);  // comma stripped
+    CHECK_EQ(parseShopCostFromOcr(lines("  42 ")), 42);
+
+    // Empty / non-shop / no lines -> -1.
+    CHECK_EQ(parseShopCostFromOcr(""), -1);
+    CHECK_EQ(parseShopCostFromOcr("{}"), -1);
+    CHECK_EQ(parseShopCostFromOcr("{\"lines\":[]}"), -1);
+    CHECK_EQ(parseShopCostFromOcr("not json"), -1);
+    CHECK_EQ(parseShopCostFromOcr("{\"lines\":[{\"text\":\"gift\"}]}"), -1);
+    // A single remappable letter is not enough to turn a word into a cost.
+    CHECK_EQ(parseShopCostFromOcr("{\"lines\":[{\"text\":\"gift305\"}]}"), -1);
+
+    // A second line that reads cleanly wins if the first is garbage.
+    const std::string two =
+        "{\"lines\":[{\"text\":\"gift\"},{\"text\":\"275\"}]}";
+    CHECK_EQ(parseShopCostFromOcr(two), 275);
+}
+
+// ---------------------------------------------------------------------------
+// Page detection
+// ---------------------------------------------------------------------------
+
+void testNotInShop() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    script.setScreen({{"home/window_assets", {640, 360, 0.95f}}});
+    const ShopAction action = controller.step(flatFrame(), MirrorTeamConfig{}, 1,
+                                              engine, &script, nullptr);
+    CHECK(!action.handled);
+    CHECK_STR(action.action, "wait");
+    CHECK(!controller.visitActive());
+}
+
+void testPanelAnchorActivates() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    // A sub-panel alone (no shop_coins) still counts as "in shop".
+    script.setScreen({{kHealReturn, {1132, 647, 0.95f}}});
+    MirrorTeamConfig team;
+    team.shop_heal = false;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_sell = false;
+    team.shop_enhance = false;
+    const ShopAction action = controller.step(flatFrame(), team, 1, engine,
+                                              &script, nullptr);
+    CHECK(action.handled);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+// ---------------------------------------------------------------------------
+// ignore_shop[floor-1]
+// ---------------------------------------------------------------------------
+
+void testIgnoreShopGoesStraightToLeave() {
+    const int floors[5] = {1, 2, 4, 5, 3};
+    for (int index = 0; index < 5; ++index) {
+        const int floor = floors[index];
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+
+        // Everything is visible; the ignore flag alone must force Leave.
+        script.setScreen({
+            {kShopCoins, {551, 137, 0.95f}},
+            {kHealAll, {1151, 346, 0.95f}},
+            {kPurchase, {753, 484, 0.95f}},
+            {kLeave, {1132, 647, 0.95f}},
+        });
+        MirrorTeamConfig team;
+        team.skill_replace_enabled = true;
+        team.shop_heal = true;
+        team.shop_buy = true;
+        team.shop_fuse = true;
+        team.shop_sell = true;
+        team.shop_enhance = true;
+        team.ignore_shop[static_cast<std::size_t>(floor - 1)] = true;
+
+        const ShopAction action = controller.step(flatFrame(), team, floor, engine,
+                                                  &script, nullptr);
+        CHECK(action.handled);
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+        CHECK_STR(action.anchor, kLeave);
+
+        // A different floor is NOT ignored: the heal stage runs first.
+        controller.resetVisit();
+        MirrorTeamConfig other = team;
+        other.ignore_shop = {false, false, false, false, false};
+        const ShopAction not_ignored =
+            controller.step(flatFrame(), other, floor, engine, &script, nullptr);
+        CHECK_STR(not_ignored.state, "MIRROR_SHOP_HEAL");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heal: <100 cost gate and the single-visit latch
+// ---------------------------------------------------------------------------
+
+void testHealSingleVisitLatch() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+    ScriptedOcr ocr;
+
+    MirrorTeamConfig team;
+    team.shop_heal = true;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_sell = false;
+    team.shop_enhance = false;
+
+    controller.setOcrSource(&ocr);
+    ocr.values["mirror/shop/my_money_heal_bbox"] = ScriptedOcr::money(500);
+
+    // Frame 1: shop + heal entry -> open the heal panel.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/heal_sinner/heal_sinner_assets",
+                       {169, 473, 0.95f}}});
+    ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK(action.handled);
+    CHECK_STR(action.state, "MIRROR_SHOP_HEAL");
+
+    // Frame 2: heal-all visible -> tapped exactly once.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kHealAll, {1151, 346, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kHealAll);
+
+    // Frame 3: return button -> back to the shop, latch heal_done.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kHealReturn, {1132, 647, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kHealReturn);
+
+    // Frame 4: if heal-all is still on screen it must NOT be tapped again.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kHealAll, {1151, 346, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK(action.anchor != kHealAll);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+
+    // A brand-new visit (page gone, then back) heals again.
+    controller.step(flatFrame(), team, 1, engine, nullptr, nullptr);  // not in shop
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kHealAll, {1151, 346, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kHealAll);
+}
+
+void testHealCostGate() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+    ScriptedOcr ocr;
+
+    MirrorTeamConfig team;
+    team.shop_heal = true;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_sell = false;
+    team.shop_enhance = false;
+
+    controller.setOcrSource(&ocr);
+
+    // 60 < 100 -> skip heal entirely; the next stage is Leave.
+    ocr.values["mirror/shop/my_money_heal_bbox"] = ScriptedOcr::money(60);
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kHealAll, {1151, 346, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    const ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    CHECK_STR(action.anchor, kLeave);
+
+    // Unreadable OCR -> the heal still happens (upstream `cost < 0`).
+    controller.resetVisit();
+    ocr.values.clear();
+    const ShopAction fallback =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(fallback.anchor, kHealAll);
+}
+
+// ---------------------------------------------------------------------------
+// Buy: must_purchase first, then refresh budgets
+// ---------------------------------------------------------------------------
+
+void testBuyMustPurchaseAndRefresh() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+    ScriptedOcr ocr;
+
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+
+    MirrorTeamConfig team;
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+    team.shop_buy = true;
+    team.shop_strategy = 0;
+    team.max_keyword_refresh = 1;
+    team.max_normal_refresh = 1;
+
+    controller.setOcrSource(&ocr);
+    ocr.values["mirror/shop/my_money_bbox"] = ScriptedOcr::money(400);
+
+    const std::map<std::string, ScriptedAnchors::Spot> shelf = {
+        {kShopCoins, {551, 137, 0.95f}},
+        {kBuyMust, {400, 300, 0.90f}},
+        {"mirror/shop/refresh_keyword_assets", {1100, 121, 0.95f}},
+        {"mirror/shop/refresh_assets", {956, 121, 0.95f}},
+    };
+    script.setScreen(shelf);
+
+    ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_BUY");
+    CHECK_STR(action.anchor, kBuyMust);
+
+    // Pending buy: the purchase button is tapped, then the gift confirm.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPurchase, {753, 484, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kPurchase);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kEgoConfirm, {602, 531, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kEgoConfirm);
+
+    // Shelf exhausted (the must-purchase crop is still there, but the same
+    // item was already bought): a keyword refresh fires because cost >= 300.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kBuyMust, {400, 300, 0.90f}},
+                      {"mirror/shop/refresh_keyword_assets", {1100, 121, 0.95f}},
+                      {"mirror/shop/refresh_assets", {956, 121, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/refresh_keyword_assets");
+
+    // The dialog then selects the active archetype's keyword (`burn`, 0). It
+    // deliberately has no `shop_coins_assets`: `dialogVisible()` must keep the
+    // visit alive instead of `resetAll()`.
+    script.setScreen({
+        {"mirror/shop/refresh_keyword_confirm_assets", {747, 560, 0.95f}},
+        {"mirror/shop/keyword/keyword_burn", {747, 300, 0.95f}},
+    });
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK(action.handled);
+    CHECK_STR(action.state, "MIRROR_SHOP_BUY");
+    CHECK_STR(action.anchor, "mirror/shop/keyword/keyword_burn");
+
+    // Confirm the dialog.
+    script.setScreen(
+        {{"mirror/shop/refresh_keyword_confirm_assets", {747, 560, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/refresh_keyword_confirm_assets");
+
+    // The confirm disappeared: Verify counts the refresh and only then is the
+    // budget spent (this tick is a settle wait, not a shelf tap).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kBuyMust, {400, 300, 0.90f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.action, "wait");
+    CHECK_STR(action.state, "MIRROR_SHOP_BUY");
+
+    // Then the normal refresh (keyword budget now spent, cost 400 >= 200).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kBuyMust, {400, 300, 0.90f}},
+                      {"mirror/shop/refresh_keyword_assets", {1100, 121, 0.95f}},
+                      {"mirror/shop/refresh_assets", {956, 121, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/refresh_assets");
+
+    // The refresh brought a new instance of the must-purchase gift in: buy it.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kBuyMust, {600, 300, 0.90f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kBuyMust);
+
+    // Complete that purchase, then clear the shelf: budgets are exhausted, so
+    // Buy finishes and Leave takes over.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPurchase, {753, 484, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kPurchase);
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kEgoConfirm, {602, 531, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kEgoConfirm);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/refresh_assets", {956, 121, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+void testBuyRefreshSkippedWhenPoor() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+    ScriptedOcr ocr;
+
+    MirrorTeamConfig team;
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+    team.shop_buy = true;
+    team.max_keyword_refresh = 3;
+    team.max_normal_refresh = 3;
+
+    controller.setOcrSource(&ocr);
+    ocr.values["mirror/shop/my_money_bbox"] = ScriptedOcr::money(150);  // < 200
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/refresh_keyword_assets", {1100, 121, 0.95f}},
+                      {"mirror/shop/refresh_assets", {956, 121, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    const ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+// ---------------------------------------------------------------------------
+// Keyword refresh dialog: refresh -> keyword_<archetype> -> confirm -> verify
+// ---------------------------------------------------------------------------
+
+void testKeywordRefreshSelectsArchetypeAndVerifies() {
+    constexpr const char* kRefreshKeyword = "mirror/shop/refresh_keyword_assets";
+    constexpr const char* kRefreshKeywordConfirm =
+        "mirror/shop/refresh_keyword_confirm_assets";
+    constexpr const char* kKeywordBurn = "mirror/shop/keyword/keyword_burn";
+
+    auto makeTeam = [] {
+        MirrorTeamConfig team;
+        team.archetype = 0;  // burn
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_buy = true;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+        team.max_keyword_refresh = 1;
+        team.max_normal_refresh = 1;
+        return team;
+    };
+
+    // ---- success: keyword -> confirm -> verify spends exactly one refresh.
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+        ScriptedOcr ocr;
+        const MirrorTeamConfig team = makeTeam();
+
+        controller.setOcrSource(&ocr);
+        ocr.values["mirror/shop/my_money_bbox"] = ScriptedOcr::money(400);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kRefreshKeyword, {1100, 121, 0.95f}},
+                          {"mirror/shop/refresh_assets", {956, 121, 0.95f}}});
+        ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kRefreshKeyword);
+        CHECK(!controller.dialogVisible());
+
+        // Dialog-only frame (no shop coins): the archetype label is tapped.
+        script.setScreen({{kRefreshKeywordConfirm, {747, 560, 0.95f}},
+                          {kKeywordBurn, {747, 300, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK(action.handled);
+        CHECK_STR(action.state, "MIRROR_SHOP_BUY");
+        CHECK_STR(action.anchor, kKeywordBurn);
+        CHECK(controller.dialogVisible());
+
+        // Confirm.
+        script.setScreen({{kRefreshKeywordConfirm, {747, 560, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kRefreshKeywordConfirm);
+
+        // Confirm gone -> Verify succeeds (settle wait, then the budget is
+        // spent: the keyword refresh is never tapped again this visit).
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kRefreshKeyword, {1100, 121, 0.95f}},
+                          {"mirror/shop/refresh_assets", {956, 121, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.action, "wait");
+        CHECK_STR(action.state, "MIRROR_SHOP_BUY");
+
+        // Boundary 400 >= 200: the normal refresh is next, not a second
+        // keyword refresh.
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, "mirror/shop/refresh_assets");
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+
+    // ---- stuck confirm: three retries, then a blank-corner dismiss with the
+    // refresh budget untouched and no `resetAll()`.
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+        ScriptedOcr ocr;
+        const MirrorTeamConfig team = makeTeam();
+
+        controller.setOcrSource(&ocr);
+        ocr.values["mirror/shop/my_money_bbox"] = ScriptedOcr::money(400);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kRefreshKeyword, {1100, 121, 0.95f}}});
+        ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kRefreshKeyword);
+
+        // The dialog never closes: every frame is still dialog-visible, so the
+        // visit must never reset.
+        script.setScreen({{kRefreshKeywordConfirm, {747, 560, 0.95f}},
+                          {kKeywordBurn, {747, 300, 0.95f}}});
+        bool dismissed = false;
+        for (int tick = 0; tick < 13; ++tick) {
+            action =
+                controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+            CHECK(action.handled);
+            if (action.action == "tap" && action.x == 64 && action.y == 36) {
+                dismissed = true;
+                CHECK(action.anchor.empty());  // blank corner, not a dialog id
+            }
+        }
+        CHECK(dismissed);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kRefreshKeyword, {1100, 121, 0.95f}},
+                          {"mirror/shop/refresh_assets", {956, 121, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        // The stuck dialog blocked keyword refreshing: the normal refresh (or
+        // Leave) runs, never another keyword dialog.
+        CHECK(action.anchor != kRefreshKeyword);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sell (strategy 0 only): open panel -> item -> confirm -> bounded
+// ---------------------------------------------------------------------------
+
+void testSellFlow() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.shop_heal = false;
+    team.shop_sell = true;
+    team.shop_strategy = 0;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+
+    const std::string abandoned =
+        "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+    // Main shop: the sell tab is present -> open it.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/sell_gift_assets", {366, 391, 0.95f}}});
+    ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_SELL");
+    CHECK_STR(action.anchor, "mirror/shop/sell_gift_assets");
+
+    // Sell panel: a discardable gift is tapped.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {abandoned, {400, 300, 0.95f}},
+                      {"mirror/shop/enhance_and_fuse_and_sell_confirm_assets",
+                       {740, 584, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, abandoned);
+
+    // Confirmation.
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor,
+              "mirror/shop/enhance_and_fuse_and_sell_confirm_assets");
+
+    // The same gift is still on screen but must NOT be re-tapped.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {abandoned, {400, 300, 0.95f}},
+                      {"mirror/shop/return_assets", {1132, 644, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/return_assets");
+    CHECK_STR(action.state, "MIRROR_SHOP_SELL");
+
+    // Sell is latched; with buy/fuse/enhance off, Leave takes over.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+// Sell is skipped entirely at strategy 1 (normal fusion) and 2 (aggressive).
+void testSellSkippedOutsideStrategyZero() {
+    for (int strategy : {1, 2}) {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+
+        MirrorTeamConfig team;
+        team.shop_heal = false;
+        team.shop_sell = true;
+        team.shop_strategy = strategy;
+        team.shop_buy = false;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {"mirror/shop/sell_gift_assets", {366, 391, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        const ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enhance: scan-region filter + 24 px de-dup
+// ---------------------------------------------------------------------------
+
+void testEnhanceDedup() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+    const std::string gift =
+        "mirror/shop/enhance_gifts/burn";  // archetype 0
+
+    MirrorTeamConfig team;
+    team.archetype = 0;
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_fuse = false;
+    team.shop_buy = false;
+    team.shop_enhance = true;
+
+    // Window in 1280x720: x 659..1132, y 243..513.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/enhance_gifts_assets", {129, 392, 0.95f}}});
+    script.setMulti({{gift, {{700, 300, 0.92f}, {800, 300, 0.92f},
+                             {100, 100, 0.92f}}}});
+
+    // Frame 1: open the enhancement panel.
+    ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/enhance_gifts_assets");
+
+    // Frame 2: pick the first in-region gift (the (100,100) one is outside).
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, gift);
+    CHECK_EQ(action.x, 700);
+    CHECK_EQ(action.y, 300);
+
+    // Frame 3: power-up -> confirm.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/power_up_assets", {805, 586, 0.95f}}});
+    script.setMulti({});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/power_up_assets");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/power_up_confirm_assets", {804, 584, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/power_up_confirm_assets");
+
+    // Frame 5: (700,300) is now de-duped; the next pick is (800,300).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+    script.setMulti({{gift, {{700, 300, 0.92f}, {800, 300, 0.92f}}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, gift);
+    CHECK_EQ(action.x, 800);
+    CHECK_EQ(action.y, 300);
+
+    // Power-up + confirm again.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/power_up_assets", {805, 586, 0.95f}}});
+    script.setMulti({});
+    controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/power_up_confirm_assets", {804, 584, 0.95f}}});
+    controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+
+    // Frame 7: everything in-region is de-duped -> two stale ticks latch the
+    // close, then Enhance ends and Leave takes over.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    script.setMulti({{gift, {{700, 300, 0.92f}, {800, 300, 0.92f}}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.action, "wait");
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.action, "wait");
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+/// Live Enhance gifts sit low on screen (y ≈ 570-630 at 720p). The scan must
+/// reach them, `power_up_confirm` is only probed after `power_up`, and the
+/// panel is closed cleanly before Leave.
+void testEnhanceScanGridAndClose() {
+    constexpr const char* kEnhanceEntry = "mirror/shop/enhance_gifts_assets";
+    constexpr const char* kSortButton = "mirror/shop/sort_button_assets";
+    constexpr const char* kPowerUp = "mirror/shop/power_up_assets";
+    constexpr const char* kPowerUpConfirm = "mirror/shop/power_up_confirm_assets";
+    const std::string gift = "mirror/shop/enhance_gifts/burn";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 0;
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_enhance = true;
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    // Open the panel.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kEnhanceEntry, {129, 392, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    script.setMulti({});
+    ShopAction action = step();
+    CHECK_STR(action.anchor, kEnhanceEntry);
+
+    // Inside: sort once (button, then the +200*scale row). `power_up_confirm`
+    // is on screen but must be ignored until a gift was powered up.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kSortButton, {1110, 155, 0.95f}},
+                      {kPowerUpConfirm, {804, 584, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    script.setMulti({{gift, {{800, 600, 0.92f}}}});
+    action = step();
+    CHECK_STR(action.anchor, kSortButton);
+    CHECK_EQ(action.x, 1110);
+    CHECK_EQ(action.y, 155);
+
+    action = step();
+    CHECK_STR(action.anchor, kSortButton);
+    CHECK_EQ(action.x, 1110);
+    CHECK_EQ(action.y, 255);  // +200 * (720/1440)
+
+    // The live lower grid (y=600) is inside the widened scan region.
+    action = step();
+    CHECK_STR(action.anchor, gift);
+    CHECK_EQ(action.x, 800);
+    CHECK_EQ(action.y, 600);
+
+    // Select -> power up -> confirm (in that order).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPowerUp, {805, 586, 0.95f}},
+                      {kPowerUpConfirm, {804, 584, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    script.setMulti({});
+    action = step();
+    CHECK_STR(action.anchor, kPowerUp);
+
+    action = step();
+    CHECK_STR(action.anchor, kPowerUpConfirm);
+
+    // Nothing left: two stale ticks latch the close, then `return_assets`
+    // leaves the panel before Leave.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPowerUp, {805, 586, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = step();
+    CHECK_STR(action.action, "wait");
+    action = step();
+    CHECK_STR(action.action, "wait");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPowerUp, {805, 586, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kReturn);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = step();
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+// ---------------------------------------------------------------------------
+// Fuse: never trusts `fuse_label`, requires the real panel, bounded pass
+// ---------------------------------------------------------------------------
+
+/// The shelf renders three vertical dividers that match the 14x44
+/// `fuse_label` crop. None of them may ever be tapped or mistaken for the
+/// fusion panel.
+void testFuseRequiresPanelBeforePicking() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    script.setMulti({{kFuseLabel,
+                      {{120, 260, 0.92f}, {420, 260, 0.92f}, {720, 260, 0.92f}}}});
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    // The only legitimate entry is `fuse_gift_assets`, never `fuse_label`.
+    int open_taps = 0;
+    for (int tick = 0; tick < 10; ++tick) {
+        const ShopAction action = step();
+        CHECK(action.anchor != kFuseLabel);
+        if (action.anchor == kFuseGift && action.action == "tap") ++open_taps;
+        if (action.state == "MIRROR_SHOP_LEAVE") break;
+    }
+    CHECK_EQ(open_taps, 4);  // bounded open retries
+}
+
+/// No `fuse_ego_gift_assets` inside the panel: the cycle times out, the panel
+/// is dismissed, and Enhance/Leave take over instead of looping the shelf.
+void testFuseMissingButtonBounded() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    const std::string abandoned =
+        "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}}});
+    script.setMulti({});
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kFuseGift);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseToSelect, {367, 330, 0.95f}},
+                      {"mirror/shop/keyword/keyword_bleed", {300, 320, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/keyword/keyword_bleed");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kFuseConfirm);
+
+    // Pick one gift, then wait for a fuse button that never appears.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {abandoned, {400, 300, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, abandoned);
+
+    int waits = 0;
+    bool blank_dismissed = false;
+    for (int tick = 0; tick < 10; ++tick) {
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        if (action.action == "wait") ++waits;
+        if (action.anchor.empty() && action.action == "tap") {
+            blank_dismissed = true;
+            CHECK_EQ(action.x, 64);  // frame.width * 0.05 at 1280x720
+            CHECK_EQ(action.y, 36);
+        }
+    }
+    CHECK(waits <= 10);  // bounded: one timeout, not an endless shelf loop
+    CHECK(blank_dismissed);
+
+    // The panel is still "open" (confirm anchor) but the return button now
+    // closes it cleanly.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    if (action.anchor == kReturn) {
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        action = controller.step(flatFrame(), team, 1, engine, &script,
+                                 nullptr);
+    }
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+void testFuseBoundedPass() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    const std::string gifts[3] = {
+        "mirror/shop/must_be_abandoned/leave0_fragment1",
+        "mirror/shop/must_be_abandoned/leave0_fragment2",
+        "mirror/shop/must_be_abandoned/leave0_fragment3",
+    };
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    // Each cycle: real panel markers only (no fuse_label shortcut anywhere).
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseGift, {248, 392, 0.95f}}});
+        script.setMulti({});
+        ShopAction action = step();
+        CHECK_STR(action.anchor, kFuseGift);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseToSelect, {367, 330, 0.95f}},
+                          {"mirror/shop/keyword/keyword_bleed",
+                           {300, 320, 0.95f}}});
+        action = step();
+        CHECK_STR(action.anchor, "mirror/shop/keyword/keyword_bleed");
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseConfirm, {750, 582, 0.95f}}});
+        action = step();
+        CHECK_STR(action.anchor, kFuseConfirm);
+
+        // Three distinct discardable gifts.
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {gifts[0], {300, 300, 0.95f}},
+                          {gifts[1], {500, 300, 0.95f}},
+                          {gifts[2], {700, 300, 0.95f}}});
+        for (int pick = 0; pick < 3; ++pick) {
+            action = step();
+            CHECK_STR(action.action, "tap");
+            CHECK_STR(action.state, "MIRROR_SHOP_FUSE");
+        }
+
+        // 90% is reached -> press the fuse button.
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseNinety, {428, 453, 0.95f}},
+                          {kFuseEgoGift, {641, 108, 0.95f}}});
+        action = step();
+        CHECK_STR(action.anchor, kFuseEgoGift);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseConfirm, {750, 582, 0.95f}}});
+        action = step();
+        CHECK_STR(action.anchor, kFuseConfirm);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kEgoConfirm, {602, 531, 0.95f}}});
+        action = step();
+        CHECK_STR(action.anchor, kEgoConfirm);
+    }
+
+    // After 3 successful cycles Fuse latches done -> Leave. No loop.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}},
+                      {kEgoConfirm, {602, 531, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    script.setMulti({});
+    for (int i = 0; i < 3; ++i) {
+        const ShopAction action = step();
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Skill replace: 3-coin selection by mode
+// ---------------------------------------------------------------------------
+
+void testSkillReplaceThreeCoins() {
+    struct Case {
+        int mode;
+        int expected_x;
+    };
+    // Upstream `select_mode = 2 - mode` over coins sorted by ascending x.
+    const Case cases[] = {
+        {0, 700},  // 1->3: rightmost coin
+        {1, 500},  // 2->3: middle coin
+        {2, 300},  // 1->2: leftmost coin
+        {3, 500},  // "all 3": (1, 0) -> middle, then leftmost
+        {4, 300},  // "all 3": (0, 1) -> leftmost, then middle
+    };
+
+    for (const Case& c : cases) {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+
+        MirrorTeamConfig team;
+        team.skill_replace_enabled = true;
+        team.skill_replace_mode = c.mode;
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_buy = false;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+
+        // Coins deliberately not in x order: sorting must happen in the FSM.
+        script.setScreen({
+            {kShopCoins, {551, 137, 0.95f}},
+            {"mirror/shop/skill_replacement_assets", {621, 317, 0.95f}},
+            {"mirror/shop/skill_replacement_confirm_assets", {755, 535, 0.95f}},
+        });
+        script.setMulti({
+            {"mirror/shop/skill_replacement_coins",
+             {{500, 200, 0.92f}, {300, 200, 0.92f}, {700, 200, 0.92f}}},
+        });
+
+        const ShopAction pick =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(pick.state, "MIRROR_SHOP_SKILL_REPLACE");
+        CHECK_STR(pick.anchor, "mirror/shop/skill_replacement_coins");
+        CHECK_EQ(pick.x, c.expected_x);
+
+        // Confirm (retry once), then the return button.
+        const ShopAction confirm =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(confirm.anchor, "mirror/shop/skill_replacement_confirm_assets");
+        const ShopAction retry =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(retry.anchor, "mirror/shop/skill_replacement_confirm_assets");
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {"mirror/shop/ID_skill_replace_search_return_assets",
+                           {1131, 648, 0.95f}}});
+        script.setMulti({});
+        const ShopAction back =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(back.anchor, "mirror/shop/ID_skill_replace_search_return_assets");
+    }
+}
+
+/// Entry tap is `y - 100*scale` (50 px at 720p), capped at two taps; the coin
+/// walk follows upstream `select_mode = 2 - mode` for modes 0..4.
+void testSkillReplaceOffsetAndModeSequence() {
+    constexpr const char* kSkillEntry = "mirror/shop/skill_replacement_assets";
+    constexpr const char* kSkillCoins = "mirror/shop/skill_replacement_coins";
+
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+
+        MirrorTeamConfig team;
+        team.skill_replace_enabled = true;
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_buy = false;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kSkillEntry, {621, 317, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+
+        ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kSkillEntry);
+        CHECK_EQ(action.x, 621);
+        CHECK_EQ(action.y, 267);  // 317 - 50
+
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kSkillEntry);
+        CHECK_EQ(action.y, 267);
+
+        // Third tap is refused: the slot is skipped and Leave takes over.
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+
+    struct Case {
+        int mode;
+        int first_x;
+        int second_x;  // 0 = no second pick
+    };
+    const Case cases[] = {
+        {0, 700, 0},
+        {1, 500, 0},
+        {2, 300, 0},
+        {3, 500, 300},
+        {4, 300, 500},
+    };
+
+    for (const Case& c : cases) {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+
+        MirrorTeamConfig team;
+        team.skill_replace_enabled = true;
+        team.skill_replace_mode = c.mode;
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_buy = false;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        script.setMulti({{kSkillCoins,
+                          {{500, 200, 0.92f}, {300, 200, 0.92f},
+                           {700, 200, 0.92f}}}});
+
+        ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kSkillCoins);
+        CHECK_EQ(action.x, c.first_x);
+
+        if (c.second_x != 0) {
+            action =
+                controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+            CHECK_STR(action.anchor, kSkillCoins);
+            CHECK_EQ(action.x, c.second_x);
+        }
+
+        action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+}
+
+void testSkillReplaceSuperShopSlots() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.skill_replace_enabled = true;
+    team.skill_replace_mode = 0;
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+
+    // Super shop: first normal slot already purchased -> go for slot 2.
+    script.setScreen({
+        {kShopCoins, {551, 137, 0.95f}},
+        {"mirror/shop/super_shop_assets", {256, 124, 0.95f}},
+        {"mirror/shop/ID_skill_replace_1_purchased_assets", {400, 300, 0.95f}},
+        {"mirror/shop/super_shop_skill_replacement_2_assets", {800, 300, 0.95f}},
+    });
+    const ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/super_shop_skill_replacement_2_assets");
+}
+
+// ---------------------------------------------------------------------------
+// Leave
+// ---------------------------------------------------------------------------
+
+void testLeaveConfirm() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.ignore_shop[0] = true;  // force Leave immediately
+
+    // Confirm dialog visible -> confirm it.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeaveConfirm, {728, 492, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    CHECK_STR(action.anchor, kLeaveConfirm);
+
+    // Then the leave button itself.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kLeave);
+
+    // Neither visible -> bounded wait, never a tap.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.action, "wait");
+    CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+/// `leave_waits` must be bounded: after 15 stalled frames the visit resets and
+/// `step()` reports `handled == false` so `runMirror()` can recover.
+void testLeaveBoundedExit() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.ignore_shop[0] = true;  // force Leave immediately
+    team.shop_heal = false;
+    team.shop_buy = false;
+    team.shop_sell = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+
+    // Shop is visible but neither leave control ever renders.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+
+    for (int tick = 0; tick < 15; ++tick) {
+        const ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK(action.handled);
+        CHECK_STR(action.action, "wait");
+        CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    }
+    CHECK(controller.visitActive());
+
+    const ShopAction exhausted =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK(!exhausted.handled);
+    CHECK_STR(exhausted.state, "MIRROR_SHOP_LEAVE");
+    CHECK(!controller.visitActive());
+}
+
+// ---------------------------------------------------------------------------
+// Stage ordering: heal -> buy when the optional stages are off
+// ---------------------------------------------------------------------------
+
+void testStageOrdering() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.shop_heal = true;
+    team.shop_sell = false;
+    team.shop_buy = true;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+    team.max_keyword_refresh = 0;
+    team.max_normal_refresh = 0;
+
+    // Main shop page: the heal entry + the shelf are both on screen. Heal
+    // runs first (stage order SkillReplace -> Heal -> Sell -> Buy -> ...).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/heal_sinner/heal_sinner_assets",
+                       {169, 473, 0.95f}},
+                      {kBuyMust, {400, 300, 0.90f}}});
+    ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_HEAL");
+    CHECK_STR(action.anchor, "mirror/shop/heal_sinner/heal_sinner_assets");
+
+    // Heal panel -> heal-all is tapped, which latches Heal as done.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kHealAll, {1151, 346, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kHealAll);
+
+    // Back on the shop page, Heal stays latched: Buy takes over.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kBuyMust, {400, 300, 0.90f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.state, "MIRROR_SHOP_BUY");
+    CHECK_STR(action.anchor, kBuyMust);
+}
+
+}  // namespace
+
+int main() {
+    std::printf("aalc shop tests\n");
+
+    testRulesLoading();
+    testParseShopCost();
+    testNotInShop();
+    testPanelAnchorActivates();
+    testIgnoreShopGoesStraightToLeave();
+    testHealSingleVisitLatch();
+    testHealCostGate();
+    testBuyMustPurchaseAndRefresh();
+    testBuyRefreshSkippedWhenPoor();
+    testKeywordRefreshSelectsArchetypeAndVerifies();
+    testSellFlow();
+    testSellSkippedOutsideStrategyZero();
+    testEnhanceDedup();
+    testEnhanceScanGridAndClose();
+    testFuseRequiresPanelBeforePicking();
+    testFuseMissingButtonBounded();
+    testFuseBoundedPass();
+    testSkillReplaceThreeCoins();
+    testSkillReplaceOffsetAndModeSequence();
+    testSkillReplaceSuperShopSlots();
+    testLeaveConfirm();
+    testLeaveBoundedExit();
+    testStageOrdering();
+
+    std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

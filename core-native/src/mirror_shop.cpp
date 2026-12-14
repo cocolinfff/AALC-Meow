@@ -1,0 +1,1802 @@
+// AALC-Android — Mirror Dungeon shop FSM + `assets/rules.json` loader.
+//
+// See `aalc/mirror_shop.hpp` for the contract. This file is a pure decision
+// engine: it never injects input and never reads pixels directly (only through
+// AnchorEngine / TaskAnchorSource / OcrEngine seams), so the host CTest suite can
+// drive it with scripted screens.
+
+#include "aalc/mirror_shop.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "aalc/json_lite.hpp"
+
+namespace aalc {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Anchor ids (verified against build-assets/assets/anchors.json)
+// ---------------------------------------------------------------------------
+
+constexpr const char* kShopCoins = "mirror/shop/shop_coins_assets";
+constexpr const char* kReturn = "mirror/shop/return_assets";
+constexpr const char* kLeave = "mirror/shop/leave_assets";
+constexpr const char* kLeaveConfirm = "mirror/shop/leave_shop_confirm_assets";
+constexpr const char* kEgoGiftConfirm =
+    "mirror/road_in_mir/ego_gift_get_confirm_assets";
+constexpr const char* kPurchase = "mirror/shop/purchase_assets";
+constexpr const char* kRefresh = "mirror/shop/refresh_assets";
+constexpr const char* kRefreshKeyword = "mirror/shop/refresh_keyword_assets";
+constexpr const char* kRefreshKeywordConfirm =
+    "mirror/shop/refresh_keyword_confirm_assets";
+constexpr const char* kLevelIVToBuy = "mirror/shop/level_IV_to_buy";
+constexpr const char* kLevelIIIToBuy = "mirror/shop/level_III_to_buy";
+
+constexpr const char* kHealEntry = "mirror/shop/heal_sinner/heal_sinner_assets";
+constexpr const char* kHealAll = "mirror/shop/heal_sinner/heal_all_sinner_assets";
+constexpr const char* kHealReturn =
+    "mirror/shop/heal_sinner/heal_sinner_return_assets";
+constexpr const char* kMyMoneyBBox = "mirror/shop/my_money_bbox";
+constexpr const char* kMyMoneyHealBBox = "mirror/shop/my_money_heal_bbox";
+
+constexpr const char* kSellGift = "mirror/shop/sell_gift_assets";
+constexpr const char* kSellGiftConfirm = "mirror/shop/sell_gift_confirm_assets";
+constexpr const char* kSellConfirm =
+    "mirror/shop/enhance_and_fuse_and_sell_confirm_assets";
+constexpr const char* kGiftsListBlock = "mirror/shop/gifts_list_block";
+
+constexpr const char* kFuseGift = "mirror/shop/fuse_gift_assets";
+constexpr const char* kFuseToSelectKeyword =
+    "mirror/shop/fuse_to_select_keyword_assets";
+constexpr const char* kFuseNinety = "mirror/shop/fuse_90%_assets";
+constexpr const char* kFuseEgoGift = "mirror/shop/fuse_ego_gift_assets";
+constexpr const char* kFuseGiftConfirm = "mirror/shop/fuse_gift_confirm_assets";
+
+constexpr const char* kEnhanceEntry = "mirror/shop/enhance_gifts_assets";
+constexpr const char* kPowerUp = "mirror/shop/power_up_assets";
+constexpr const char* kPowerUpConfirm = "mirror/shop/power_up_confirm_assets";
+constexpr const char* kSortButton = "mirror/shop/sort_button_assets";
+
+constexpr const char* kSkillEntry = "mirror/shop/skill_replacement_assets";
+constexpr const char* kSkillCoins = "mirror/shop/skill_replacement_coins";
+constexpr const char* kSkillConfirm = "mirror/shop/skill_replacement_confirm_assets";
+constexpr const char* kSkillReturn = "mirror/shop/ID_skill_replace_search_return_assets";
+constexpr const char* kSuperShop = "mirror/shop/super_shop_assets";
+constexpr const char* kSuperSkill1 = "mirror/shop/super_shop_skill_replacement_1_assets";
+constexpr const char* kSuperSkill2 = "mirror/shop/super_shop_skill_replacement_2_assets";
+constexpr const char* kIdSkillSearch = "mirror/shop/ID_skill_search_assets";
+constexpr const char* kIdPurchased0 = "mirror/shop/ID_skill_replace_0_purchased_assets";
+constexpr const char* kIdPurchased1 = "mirror/shop/ID_skill_replace_1_purchased_assets";
+constexpr const char* kIdPurchased2 = "mirror/shop/ID_skill_replace_2_purchased_assets";
+
+/// Any anchor that proves a shop sub-panel is open (`in_shop.py`'s stages).
+constexpr const char* kShopPanelAnchors[] = {
+    kHealReturn,
+    kSellConfirm,
+    kPowerUp,
+    kPowerUpConfirm,
+    kFuseEgoGift,
+    kFuseGiftConfirm,
+    kSkillConfirm,
+    kSkillReturn,
+    kLeaveConfirm,
+    kPurchase,
+};
+
+constexpr const char* kStateSkill = "MIRROR_SHOP_SKILL_REPLACE";
+constexpr const char* kStateHeal = "MIRROR_SHOP_HEAL";
+constexpr const char* kStateSell = "MIRROR_SHOP_SELL";
+constexpr const char* kStateBuy = "MIRROR_SHOP_BUY";
+constexpr const char* kStateFuse = "MIRROR_SHOP_FUSE";
+constexpr const char* kStateEnhance = "MIRROR_SHOP_ENHANCE";
+constexpr const char* kStateLeave = "MIRROR_SHOP_LEAVE";
+
+constexpr int kTapWaitMs = 900;
+constexpr int kWaitMs = 700;
+constexpr int kSwipeDurationMs = 600;
+
+enum class Stage {
+    SkillReplace = 0,
+    Heal,
+    Sell,
+    Buy,
+    Fuse,
+    Enhance,
+    Leave,
+};
+
+const char* stageStateName(Stage stage) noexcept {
+    switch (stage) {
+        case Stage::SkillReplace: return kStateSkill;
+        case Stage::Heal: return kStateHeal;
+        case Stage::Sell: return kStateSell;
+        case Stage::Buy: return kStateBuy;
+        case Stage::Fuse: return kStateFuse;
+        case Stage::Enhance: return kStateEnhance;
+        case Stage::Leave: return kStateLeave;
+    }
+    return kStateLeave;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+std::string joinPath(std::string dir, std::string_view leaf) {
+    while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+    if (dir.empty()) return std::string(leaf);
+    return dir + "/" + std::string(leaf);
+}
+
+std::string basenameOf(std::string_view path) {
+    const std::size_t pos = path.find_last_of('/');
+    return pos == std::string_view::npos ? std::string(path)
+                                         : std::string(path.substr(pos + 1));
+}
+
+bool pathStartsWith(std::string_view text, std::string_view prefix) {
+    return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool isDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+
+/// OCR digit normalisation, upstream `_MONEY_OCR_TRANSLATION`.
+char normalizeMoneyDigit(char c) noexcept {
+    switch (c) {
+        case 'O': case 'o': case 'D': case 'Q': return '0';
+        case 'I': case 'l': case '|': case '!': return '1';
+        case 'Z': case 'z': return '2';
+        case 's': case 'S': return '5';
+        case 'G': return '6';
+        case 'B': return '8';
+        case 'h': return '4';
+        default: break;
+    }
+    return c;
+}
+
+struct Mark {
+    std::string id;
+    int x = 0;
+    int y = 0;
+    int taps = 0;
+};
+
+bool nearMark(const std::vector<Mark>& marks, const std::string& id, int x, int y,
+              int distance = 24) {
+    for (const Mark& mark : marks) {
+        if (mark.id != id) continue;
+        if (std::abs(mark.x - x) <= distance && std::abs(mark.y - y) <= distance) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool overTapped(const std::vector<Mark>& marks, const std::string& id, int x, int y,
+                int distance = 24, int limit = 1) {
+    for (const Mark& mark : marks) {
+        if (mark.id != id) continue;
+        if (std::abs(mark.x - x) <= distance && std::abs(mark.y - y) <= distance) {
+            return mark.taps >= limit;
+        }
+    }
+    return false;
+}
+
+void noteMark(std::vector<Mark>& marks, const std::string& id, int x, int y,
+              int distance = 24) {
+    for (Mark& mark : marks) {
+        if (mark.id == id && std::abs(mark.x - x) <= distance &&
+            std::abs(mark.y - y) <= distance) {
+            ++mark.taps;
+            mark.x = x;
+            mark.y = y;
+            return;
+        }
+    }
+    marks.push_back(Mark{id, x, y, 1});
+}
+
+int tapX(const AnchorMatch& m) noexcept {
+    if (m.tap_x == 0 && m.tap_y == 0 && (m.match_x != 0 || m.match_y != 0)) {
+        return m.match_x;
+    }
+    return m.tap_x;
+}
+
+int tapY(const AnchorMatch& m) noexcept {
+    if (m.tap_x == 0 && m.tap_y == 0 && (m.match_x != 0 || m.match_y != 0)) {
+        return m.match_y;
+    }
+    return m.tap_y;
+}
+
+/// Coin pick order for a 3-coin replacement panel (coins sorted by ascending
+/// x). Mirror of upstream `in_shop.py:1196-1210`: `select_mode = 2 - mode`, so
+/// mode 0 -> rightmost, 1 -> middle, 2 -> leftmost, and the "replace
+/// everything" modes 3/4 walk `(1, 0)` / `(0, 1)`.
+std::vector<int> skillModeSequence(int mode) {
+    if (mode == 3) return {1, 0};
+    if (mode == 4) return {0, 1};
+    if (mode >= 0 && mode <= 2) return {2 - mode};
+    return {};
+}
+
+/// Upstream `100 * scale` when `scale = frame.height / 1440`: the skill-replace
+/// entry is clicked above the module crop (50 px at 720p).
+int scaledUpstream(int pixels_at_1440, int frame_height) noexcept {
+    return static_cast<int>(std::lround(
+        static_cast<double>(pixels_at_1440) *
+        static_cast<double>(frame_height > 0 ? frame_height : 720) / 1440.0));
+}
+
+bool fusionResultMatches(std::string_view path, int archetype) {
+    const std::string base = basenameOf(path);
+    const std::string arch(MirrorTeamConfig::archetypeName(archetype));
+    if (base == arch) return true;
+    return pathStartsWith(base, arch + "_");
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// ShopRules
+// ---------------------------------------------------------------------------
+
+ShopRules ShopRules::loadFromDir(const std::string& resource_dir) {
+    ShopRules out;
+    const std::string path = joinPath(resource_dir, "assets/rules.json");
+
+    std::string error;
+    const std::string text = jsonlite::readFile(path, &error);
+    if (text.empty()) return out;
+
+    const jsonlite::Value root = jsonlite::parse(text, &error);
+    if (!root.isObject()) return out;
+
+    const jsonlite::Value* shop = root.find("shop");
+    if (shop == nullptr || !shop->isObject()) return out;
+
+    const auto readList = [shop](const char* key, std::vector<std::string>& target) {
+        const jsonlite::Value* array = shop->find(key);
+        if (array == nullptr || !array->isArray()) return;
+        for (std::size_t i = 0; i < array->size(); ++i) {
+            const jsonlite::Value& item = array->at(i);
+            if (!item.isString()) continue;
+            std::string value(item.asString());
+            if (!value.empty()) target.push_back(std::move(value));
+        }
+    };
+    readList("must_purchase", out.must_purchase);
+    readList("must_be_abandoned", out.must_be_abandoned);
+    readList("fusion_result", out.fusion_result);
+    out.loaded_from_file = true;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// parseShopCostFromOcr
+// ---------------------------------------------------------------------------
+
+int parseShopCostFromOcr(std::string_view ocr_json) {
+    if (ocr_json.empty()) return -1;
+
+    std::string error;
+    const jsonlite::Value root = jsonlite::parse(ocr_json, &error);
+    if (!root.isObject()) return -1;
+
+    const jsonlite::Value* lines = root.find("lines");
+    if (lines == nullptr || !lines->isArray()) return -1;
+
+    std::vector<std::string> texts;
+    texts.reserve(lines->size());
+    for (std::size_t i = 0; i < lines->size(); ++i) {
+        const jsonlite::Value& line = lines->at(i);
+        if (!line.isObject()) continue;
+        const jsonlite::Value* text = line.find("text");
+        if (text == nullptr || !text->isString()) continue;
+        texts.emplace_back(text->asString());
+    }
+    if (texts.empty()) return -1;
+
+    // Pass 1: already a clean number once spaces/commas are gone.
+    for (const std::string& raw : texts) {
+        std::string cleaned;
+        for (char c : raw) {
+            if (c == ' ' || c == ',' || c == '\t' || c == '\r' || c == '\n') continue;
+            cleaned.push_back(c);
+        }
+        if (cleaned.empty() || cleaned.size() > 9) continue;
+        bool all_digits = true;
+        for (char c : cleaned) {
+            if (!isDigit(c)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) return std::stoi(cleaned);
+    }
+
+    // Pass 2: OCR typos. Exact upstream order
+    // `text.translate(_MONEY_OCR_TRANSLATION).isdigit()`: the substitution is
+    // applied in place (each char maps to exactly one char, never dropped) and
+    // the *whole* translated line must be digits. So `"3O5"` -> `305` and
+    // `"l20"` -> `120`, while a word with one remappable letter (`"gift"`) is
+    // rejected rather than silently coerced into a cost.
+    for (const std::string& raw : texts) {
+        std::string translated;
+        translated.reserve(raw.size());
+        for (char c : raw) {
+            if (c == ' ' || c == ',' || c == '\t' || c == '\r' || c == '\n') continue;
+            translated.push_back(normalizeMoneyDigit(c));
+        }
+        if (translated.empty() || translated.size() > 9) continue;
+        bool all_digits = true;
+        for (char c : translated) {
+            if (!isDigit(c)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) return std::stoi(translated);
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// MirrorShopController::Impl
+// ---------------------------------------------------------------------------
+
+struct MirrorShopController::Impl {
+    ShopRules rules;
+    const ShopOcrSource* ocr_source = nullptr;
+
+    Stage stage = Stage::SkillReplace;
+    bool visit_active = false;
+
+    // Per-step bindings (never retained across frames).
+    FrameView frame;
+    AnchorEngine* anchors = nullptr;
+    const TaskAnchorSource* source = nullptr;
+    OcrEngine* ocr = nullptr;
+    const MirrorTeamConfig* team = nullptr;
+    std::vector<std::string> locales = AnchorEngine::preferredLocales();
+
+    // Latches.
+    bool skill_done = false;
+    bool heal_done = false;
+    bool heal_tapped = false;
+    bool sell_done = false;
+    bool buy_done = false;
+    bool fuse_done = false;
+    bool enhance_done = false;
+
+    // Skill replacement.
+    int skill_slot = 0;
+    int skill_mode_step = 0;
+    int skill_coins_tapped = 0;  // bool as int to keep the latch obvious
+    int skill_confirms = 0;
+    int skill_entry_taps = 0;
+    int skill_wait = 0;
+
+    // Heal.
+    int heal_wait = 0;
+
+    // Sell.
+    bool sell_mode_open = false;
+    bool sell_dragged = false;
+    bool sell_item_pending = false;
+    int sell_pending_ticks = 0;
+    std::vector<Mark> sell_marks;
+    int sell_purchases = 0;
+
+    // Buy.
+    bool buy_pending = false;
+    int purchase_taps = 0;
+    int pending_wait = 0;
+    int buy_taps = 0;
+    int keyword_refreshes = 0;
+    int normal_refreshes = 0;
+
+    /// `in_shop.py:297-332` refresh dialog: refresh -> keyword_<archetype> ->
+    /// confirm -> verify. `keyword_refreshes` only advances after the verify.
+    enum class KeywordRefreshPhase {
+        Idle = 0,
+        PickKeyword,
+        Confirm,
+        Verify,
+    };
+    KeywordRefreshPhase keyword_phase = KeywordRefreshPhase::Idle;
+    int keyword_pick_wait = 0;  ///< ticks spent waiting for the dialog
+    int keyword_misses = 0;     ///< keyword crop misses in PickKeyword
+    int keyword_cycles = 0;     ///< Verify -> PickKeyword retries (max 3)
+    /// Set when a refresh dialog cannot be driven to a clean close. Until the
+    /// visit ends the FSM never re-opens one (no infinite refresh loop).
+    bool keyword_refresh_blocked = false;
+    std::vector<Mark> buy_marks;
+
+    // Fuse.
+    enum class FusePhase {
+        Open = 0,
+        Keyword,
+        PickGifts,
+        PressFuse,
+        ConfirmKeyword,
+        ConfirmGift,
+        ExitPanel,
+    };
+    FusePhase fuse_phase = FusePhase::Open;
+    int fuse_cycles = 0;  ///< successful fusion cycles (max 3)
+    int fuse_tries = 0;   ///< every cycle attempt, success or timeout (max 4)
+    int fuse_picks = 0;
+    bool fuse_keyword_selected = false;
+    /// True once `fusePanelOpen()` proved we really are inside the panel (not
+    /// merely on the shop shelf). Gates the "already selected" shortcut.
+    bool fuse_entered_panel = false;
+    int fuse_open_taps = 0;
+    int fuse_exit_taps = 0;
+    int fuse_wait = 0;
+    std::vector<Mark> fuse_marks;
+
+    // Enhance.
+    bool enhance_panel_open = false;
+    bool enhance_sort_done = false;
+    bool enhance_sort_pending = false;
+    int enhance_sort_x = 0;
+    int enhance_sort_y = 0;
+    bool enhance_gift_selected = false;
+    bool enhance_await_confirm = false;
+    bool enhance_closing = false;
+    int enhance_close_taps = 0;
+    int enhancements = 0;
+    int enhance_stale = 0;
+    int enhance_wait = 0;
+    std::vector<std::pair<int, int>> enhanced_positions;
+
+    // Leave.
+    int leave_waits = 0;
+
+    // ---- matching -------------------------------------------------------
+
+    void bind(const FrameView& in_frame, AnchorEngine& in_anchors,
+              const TaskAnchorSource* in_source, OcrEngine* in_ocr) {
+        frame = in_frame;
+        anchors = &in_anchors;
+        source = in_source;
+        ocr = in_ocr;
+    }
+
+    bool find(const std::string& id, AnchorMatch* out = nullptr,
+              float min_score = 0.0f) {
+        AnchorMatch match;
+        if (source != nullptr) {
+            match = source->match(id);
+        } else {
+            match = anchors->matchBestVariant(frame, id, locales,
+                                              SearchWindow::Normal, 0.0f, nullptr,
+                                              0.90f);
+        }
+        bool found = match.matched && match.error.empty();
+        if (found && min_score > 0.0f && match.score > 0.0f &&
+            match.score < min_score) {
+            found = false;
+        }
+        if (found && out != nullptr) *out = match;
+        return found;
+    }
+
+    std::vector<AnchorMatch> findAll(const std::string& id,
+                                     float min_score = 0.0f) {
+        std::vector<AnchorMatch> hits;
+        if (source != nullptr) {
+            hits = source->matchAll(id);
+        } else {
+            std::string error;
+            hits = anchors->matchMultiTargets(frame, id, locales, 0.0f, 40,
+                                              nullptr, &error);
+        }
+        if (min_score <= 0.0f) return hits;
+        hits.erase(std::remove_if(hits.begin(), hits.end(),
+                                  [min_score](const AnchorMatch& m) {
+                                      return m.score > 0.0f && m.score < min_score;
+                                  }),
+                   hits.end());
+        return hits;
+    }
+
+    bool shopVisible() {
+        if (find(kShopCoins)) return true;
+        for (const char* id : kShopPanelAnchors) {
+            if (find(id)) return true;
+        }
+        return false;
+    }
+
+    /// True when a shop modal is on screen. `shopVisible()` alone is not enough:
+    /// a keyword-refresh/confirm or power-up dialog can cover `shop_coins_assets`
+    /// and every panel anchor, and `step()` must NOT treat that frame as "left
+    /// the shop" (which would `resetAll()` and wipe the refresh sub-state).
+    ///
+    /// Only the single active archetype's keyword crop is probed — never all ten
+    /// crops, which would match the shelf's vertical dividers.
+    bool dialogVisible() {
+        if (find(kRefreshKeywordConfirm)) return true;
+        if (find(keywordId())) return true;
+        if (find(kPowerUp)) return true;
+        if (find(kSortButton)) return true;
+        if (find(kFuseToSelectKeyword)) return true;
+        if (find(kFuseGiftConfirm)) return true;
+        if (find(kFuseEgoGift)) return true;
+        if (find(kSkillConfirm)) return true;
+        return false;
+    }
+
+    int readMoney(const char* bbox_id) {
+        if (ocr_source != nullptr) {
+            return parseShopCostFromOcr(ocr_source->ocrJson(bbox_id));
+        }
+        if (ocr == nullptr || !ocr->available()) return -1;
+
+        int rx = 571;
+        int ry = 114;
+        int rw = 87;
+        int rh = 46;
+        if (std::string_view(bbox_id) == kMyMoneyHealBBox) {
+            rx = 1116;
+            ry = 94;
+            rw = 80;
+            rh = 44;
+        }
+        const AnchorDef def = anchors->anchorById(bbox_id);
+        if (def.valid()) {
+            rx = def.roi.x;
+            ry = def.roi.y;
+            rw = def.roi.width;
+            rh = def.roi.height;
+        }
+        if (rw <= 0 || rh <= 0) return -1;
+        return parseShopCostFromOcr(ocr->runOcr(frame, rx, ry, rw, rh));
+    }
+
+    // ---- action builders ------------------------------------------------
+
+    ShopAction tap(const char* state, const std::string& anchor, int x, int y,
+                   std::string message, int wait_ms = kTapWaitMs) const {
+        ShopAction action;
+        action.handled = true;
+        action.state = state;
+        action.action = "tap";
+        action.anchor = anchor;
+        action.x = x;
+        action.y = y;
+        action.wait_ms = wait_ms;
+        action.message = std::move(message);
+        return action;
+    }
+
+    ShopAction swipe(const char* state, const std::string& anchor, int x, int y,
+                     int x2, int y2, int duration_ms, std::string message) const {
+        ShopAction action;
+        action.handled = true;
+        action.state = state;
+        action.action = "swipe";
+        action.anchor = anchor;
+        action.x = x;
+        action.y = y;
+        action.x2 = x2;
+        action.y2 = y2;
+        action.swipe_duration_ms = duration_ms;
+        action.wait_ms = kWaitMs;
+        action.message = std::move(message);
+        return action;
+    }
+
+    ShopAction wait(const char* state, std::string message,
+                    int wait_ms = kWaitMs) const {
+        ShopAction action;
+        action.handled = true;
+        action.state = state;
+        action.action = "wait";
+        action.wait_ms = wait_ms;
+        action.message = std::move(message);
+        return action;
+    }
+
+    // ---- Skill replace --------------------------------------------------
+
+    struct SkillSlot {
+        std::string entry;
+        std::string purchased;
+    };
+
+    std::vector<SkillSlot> skillSlots() {
+        std::vector<SkillSlot> slots;
+        if (find(kSuperShop)) {
+            slots.push_back(SkillSlot{kSuperSkill1, kIdPurchased1});
+            slots.push_back(SkillSlot{kSuperSkill2, kIdPurchased2});
+            slots.push_back(SkillSlot{kIdSkillSearch, kIdPurchased0});
+        } else {
+            slots.push_back(SkillSlot{kSkillEntry, kIdPurchased0});
+        }
+        return slots;
+    }
+
+    void resetSkillStep() {
+        skill_coins_tapped = 0;
+        skill_confirms = 0;
+        skill_entry_taps = 0;
+        skill_wait = 0;
+    }
+
+    void advanceSkillStep(int mode) {
+        const std::vector<int> sequence = skillModeSequence(mode);
+        if (!sequence.empty() &&
+            skill_mode_step + 1 < static_cast<int>(sequence.size())) {
+            ++skill_mode_step;
+        } else {
+            ++skill_slot;
+            skill_mode_step = 0;
+        }
+        resetSkillStep();
+    }
+
+    bool skillStepIsLast(int mode) const {
+        const std::vector<int> sequence = skillModeSequence(mode);
+        if (sequence.empty()) return true;
+        return skill_mode_step + 1 >= static_cast<int>(sequence.size());
+    }
+
+    void skipSkillSlot() {
+        ++skill_slot;
+        skill_mode_step = 0;
+        resetSkillStep();
+    }
+
+    std::optional<ShopAction> stepSkill(const MirrorTeamConfig& cfg) {
+        if (skill_done) return std::nullopt;
+
+        const std::vector<SkillSlot> slots = skillSlots();
+        for (int guard = 0; guard < 16; ++guard) {
+            // Skip already-replaced slots (`ID_skill_replace_N_purchased`).
+            while (skill_slot < static_cast<int>(slots.size()) &&
+                   find(slots[static_cast<std::size_t>(skill_slot)].purchased)) {
+                ++skill_slot;
+                skill_mode_step = 0;
+                resetSkillStep();
+            }
+            if (skill_slot >= static_cast<int>(slots.size())) {
+                skill_done = true;
+                return std::nullopt;
+            }
+
+            const SkillSlot& slot = slots[static_cast<std::size_t>(skill_slot)];
+            AnchorMatch confirm;
+            const bool confirm_visible = find(kSkillConfirm, &confirm);
+            AnchorMatch ret;
+            const bool return_visible = find(kSkillReturn, &ret);
+
+            if (skill_coins_tapped != 0) {
+                if (confirm_visible && skill_confirms < 2) {
+                    ++skill_confirms;
+                    return tap(kStateSkill, kSkillConfirm, tapX(confirm),
+                               tapY(confirm),
+                               "confirm the shop skill replacement");
+                }
+                // The panel closed (success) or the retry budget is spent.
+                if (return_visible) {
+                    const bool was_last = skillStepIsLast(cfg.skill_replace_mode);
+                    advanceSkillStep(cfg.skill_replace_mode);
+                    if (!was_last) {
+                        // A second pass of a "replace everything" mode only
+                        // continues while the coin options are still on screen.
+                        skipSkillSlot();
+                    }
+                    return tap(kStateSkill, kSkillReturn, tapX(ret), tapY(ret),
+                               "leave the skill replacement search");
+                }
+                if (skill_confirms >= 2 && skill_wait < 2) {
+                    // Grace tick: the search-return button renders one frame
+                    // after the confirm dialog closes.
+                    ++skill_wait;
+                    return wait(kStateSkill,
+                                "skill replacement: closing the confirm", 400);
+                }
+                const bool was_last = skillStepIsLast(cfg.skill_replace_mode);
+                const bool more_coins = findAll(kSkillCoins).size() == 3;
+                advanceSkillStep(cfg.skill_replace_mode);
+                if (!was_last && !more_coins) {
+                    // Nothing left to replace on this slot.
+                    skipSkillSlot();
+                }
+                continue;
+            }
+
+            const std::vector<int> sequence =
+                skillModeSequence(cfg.skill_replace_mode);
+            if (sequence.empty()) {
+                // Unknown mode: never guess a coin position.
+                skipSkillSlot();
+                continue;
+            }
+
+            std::vector<AnchorMatch> coins = findAll(kSkillCoins);
+            if (coins.size() == 3) {
+                std::sort(coins.begin(), coins.end(),
+                          [](const AnchorMatch& a, const AnchorMatch& b) {
+                              return tapX(a) < tapX(b);
+                          });
+                const std::size_t step = static_cast<std::size_t>(
+                    std::min(skill_mode_step,
+                             static_cast<int>(sequence.size()) - 1));
+                const int index = sequence[step];
+                const AnchorMatch& pick = coins[static_cast<std::size_t>(index)];
+                skill_coins_tapped = 1;
+                return tap(kStateSkill, kSkillCoins, tapX(pick), tapY(pick),
+                           "select the skill replacement option");
+            }
+
+            if (confirm_visible) {
+                // Panel is open but the coin strip has not been recognised yet.
+                if (++skill_wait > 4) skipSkillSlot();
+                return wait(kStateSkill, "skill replacement: reading options", 500);
+            }
+
+            AnchorMatch entry;
+            if (skill_entry_taps < 2 && find(slot.entry, &entry)) {
+                ++skill_entry_taps;
+                skill_wait = 0;
+                // Upstream `in_shop.py:1246` clicks `y - 100 * scale` above the
+                // module crop (50 px at 720p), not the crop centre.
+                const int offset = scaledUpstream(100, frame.height);
+                return tap(kStateSkill, slot.entry, tapX(entry),
+                           tapY(entry) - offset,
+                           "open the skill replacement option");
+            }
+            // Two taps without the 3-coin strip or confirm: already handled.
+            skipSkillSlot();
+        }
+        return wait(kStateSkill, "skill replacement: settling");
+    }
+
+    // ---- Heal -----------------------------------------------------------
+
+    std::optional<ShopAction> stepHeal(const MirrorTeamConfig& cfg) {
+        if (heal_done) return std::nullopt;
+
+        if (heal_tapped) {
+            AnchorMatch ret;
+            if (find(kHealReturn, &ret)) {
+                heal_done = true;
+                return tap(kStateHeal, kHealReturn, tapX(ret), tapY(ret),
+                           "return from the heal panel");
+            }
+            // The panel may close itself once everyone is healed.
+            if (find(kShopCoins)) {
+                heal_done = true;
+                return std::nullopt;
+            }
+            if (++heal_wait > 6) {
+                heal_done = true;
+                return std::nullopt;
+            }
+            return wait(kStateHeal, "heal: waiting for the heal panel", 500);
+        }
+
+        // Cost gate: a readable price below 100 is not worth healing for.
+        const int cost = readMoney(kMyMoneyHealBBox);
+        if (cost >= 0 && cost < 100) {
+            heal_done = true;
+            return std::nullopt;
+        }
+        (void)cfg;
+
+        AnchorMatch heal_all;
+        if (find(kHealAll, &heal_all)) {
+            heal_tapped = true;
+            heal_wait = 0;
+            return tap(kStateHeal, kHealAll, tapX(heal_all), tapY(heal_all),
+                       "heal all sinners");
+        }
+        AnchorMatch entry;
+        if (find(kHealEntry, &entry)) {
+            heal_wait = 0;
+            return tap(kStateHeal, kHealEntry, tapX(entry), tapY(entry),
+                       "open the heal panel");
+        }
+        // No heal controls on this frame (already healed, or the panel never
+        // appeared): do not tap the shared back button, just move on.
+        heal_done = true;
+        return std::nullopt;
+    }
+
+    // ---- Sell -----------------------------------------------------------
+
+    std::optional<ShopAction> stepSell(const MirrorTeamConfig& cfg) {
+        (void)cfg;
+        if (sell_done) return std::nullopt;
+
+        if (!sell_mode_open) {
+            AnchorMatch tab;
+            if (find(kSellGift, &tab)) {
+                sell_mode_open = true;
+                return tap(kStateSell, kSellGift, tapX(tab), tapY(tab),
+                           "open the gift selling panel");
+            }
+            sell_done = true;
+            return std::nullopt;
+        }
+
+        if (sell_purchases >= 10) {
+            // Bounded: a visit sells at most 10 gifts (upstream `sell_chance`).
+            if (++sell_pending_ticks > 2) {
+                AnchorMatch ret;
+                if (find(kReturn, &ret)) {
+                    sell_done = true;
+                    return tap(kStateSell, kReturn, tapX(ret), tapY(ret),
+                               "leave the gift selling panel");
+                }
+                sell_done = true;
+                return std::nullopt;
+            }
+            return wait(kStateSell, "sell: closing the selling panel", 400);
+        }
+
+        // A selected gift opens the sell-confirm control. Only tap it when a
+        // gift selection is actually pending, never on a stale panel.
+        if (sell_item_pending) {
+            AnchorMatch confirm;
+            if (find(kSellGiftConfirm, &confirm)) {
+                ++sell_purchases;
+                sell_item_pending = false;
+                sell_pending_ticks = 0;
+                return tap(kStateSell, kSellGiftConfirm, tapX(confirm),
+                           tapY(confirm), "confirm selling the gift");
+            }
+            if (find(kSellConfirm, &confirm)) {
+                ++sell_purchases;
+                sell_item_pending = false;
+                sell_pending_ticks = 0;
+                return tap(kStateSell, kSellConfirm, tapX(confirm),
+                           tapY(confirm), "confirm selling the gift");
+            }
+            if (++sell_pending_ticks > 2) {
+                sell_item_pending = false;
+                sell_pending_ticks = 0;
+            } else {
+                return wait(kStateSell, "sell: waiting for the sell confirm", 400);
+            }
+        }
+
+        // Tap the discardable gifts in rules order. `sell_marks` de-dups each
+        // position so an unconfirmed sell can never re-tap the same gift.
+        for (const std::string& id : rules.must_be_abandoned) {
+            AnchorMatch gift;
+            if (!find(id, &gift)) continue;
+            if (nearMark(sell_marks, id, tapX(gift), tapY(gift))) continue;
+            noteMark(sell_marks, id, tapX(gift), tapY(gift));
+            sell_item_pending = true;
+            sell_pending_ticks = 0;
+            return tap(kStateSell, id, tapX(gift), tapY(gift),
+                       "select a discardable gift to sell");
+        }
+
+        // One downward drag per visit to reveal more gifts.
+        if (!sell_dragged) {
+            AnchorMatch block;
+            if (find(kGiftsListBlock, &block)) {
+                const int fh = frame.height > 0 ? frame.height : 720;
+                const int dy = static_cast<int>(
+                    std::lround(250.0 * static_cast<double>(fh) / 720.0));
+                sell_dragged = true;
+                return swipe(kStateSell, kGiftsListBlock, tapX(block), tapY(block),
+                             tapX(block), tapY(block) + dy, kSwipeDurationMs,
+                             "scroll the gift list");
+            }
+        }
+
+        AnchorMatch ret;
+        if (find(kReturn, &ret)) {
+            sell_done = true;
+            return tap(kStateSell, kReturn, tapX(ret), tapY(ret),
+                       "finish selling gifts");
+        }
+        sell_done = true;
+        return std::nullopt;
+    }
+
+    // ---- Buy ------------------------------------------------------------
+
+    bool buyCandidate(std::optional<ShopAction>* out) {
+        // (a) rules.must_purchase crops at 0.85.
+        for (const std::string& id : rules.must_purchase) {
+            AnchorMatch gift;
+            if (!find(id, &gift, 0.85f)) continue;
+            if (overTapped(buy_marks, id, tapX(gift), tapY(gift))) continue;
+            noteMark(buy_marks, id, tapX(gift), tapY(gift));
+            buy_pending = true;
+            purchase_taps = 0;
+            pending_wait = 0;
+            ++buy_taps;
+            *out = tap(kStateBuy, id, tapX(gift), tapY(gift),
+                       "buy a must-purchase gift");
+            return true;
+        }
+
+        // (b) Aggressive fusion materials at 0.82.
+        if (team != nullptr && team->shop_strategy == 2) {
+            for (const char* id : {kLevelIVToBuy, kLevelIIIToBuy}) {
+                AnchorMatch gift;
+                if (!find(id, &gift, 0.82f)) continue;
+                if (overTapped(buy_marks, id, tapX(gift), tapY(gift))) continue;
+                noteMark(buy_marks, id, tapX(gift), tapY(gift));
+                buy_pending = true;
+                purchase_taps = 0;
+                pending_wait = 0;
+                ++buy_taps;
+                *out = tap(kStateBuy, id, tapX(gift), tapY(gift),
+                           "buy an enhancement material");
+                return true;
+            }
+        }
+
+        // (c) The team's own archetype gifts, row-major from the shelf.
+        if (team != nullptr) {
+            const std::string id =
+                "mirror/shop/enhance_gifts/shop_" +
+                std::string(MirrorTeamConfig::archetypeName(team->archetype));
+            std::vector<AnchorMatch> hits = findAll(id, 0.85f);
+            std::sort(hits.begin(), hits.end(),
+                      [](const AnchorMatch& a, const AnchorMatch& b) {
+                          const int a_row = tapY(a) / 40;
+                          const int b_row = tapY(b) / 40;
+                          if (a_row != b_row) return a_row < b_row;
+                          return tapX(a) < tapX(b);
+                      });
+            for (const AnchorMatch& hit : hits) {
+                if (overTapped(buy_marks, id, tapX(hit), tapY(hit))) continue;
+                noteMark(buy_marks, id, tapX(hit), tapY(hit));
+                buy_pending = true;
+                purchase_taps = 0;
+                pending_wait = 0;
+                ++buy_taps;
+                *out = tap(kStateBuy, id, tapX(hit), tapY(hit),
+                           "buy an archetype gift");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// `in_shop.py:297-332`: refresh -> select `keyword_<archetype>` -> confirm
+    /// -> verify the confirm dialog actually closed. Returns `nullopt` only when
+    /// the dialog is idle, so the shelf logic below can run.
+    std::optional<ShopAction> stepKeywordRefresh() {
+        if (keyword_phase == KeywordRefreshPhase::Idle) return std::nullopt;
+
+        const int fw = frame.width > 0 ? frame.width : 1280;
+        const int fh = frame.height > 0 ? frame.height : 720;
+        const int blank_x = static_cast<int>(std::lround(fw * 0.05));
+        const int blank_y = static_cast<int>(std::lround(fh * 0.05));
+
+        if (keyword_phase == KeywordRefreshPhase::PickKeyword) {
+            AnchorMatch keyword;
+            if (find(keywordId(), &keyword)) {
+                keyword_phase = KeywordRefreshPhase::Confirm;
+                keyword_misses = 0;
+                keyword_pick_wait = 0;
+                return tap(kStateBuy, keywordId(), tapX(keyword), tapY(keyword),
+                           "select the shop keyword to refresh");
+            }
+            AnchorMatch confirm;
+            if (find(kRefreshKeywordConfirm, &confirm)) {
+                // The dialog is up but the archetype label was not recognised.
+                if (++keyword_misses >= 4) {
+                    keyword_phase = KeywordRefreshPhase::Idle;
+                    keyword_refresh_blocked = true;
+                    keyword_misses = 0;
+                    keyword_pick_wait = 0;
+                    return tap(kStateBuy, std::string(), blank_x, blank_y,
+                               "dismiss the unreadable keyword refresh dialog");
+                }
+                return wait(kStateBuy, "buy: reading the keyword choices", 500);
+            }
+            if (++keyword_pick_wait > 4) {
+                // The refresh tap never produced a dialog. Stop trying for this
+                // visit (and never burn the refresh budget).
+                keyword_phase = KeywordRefreshPhase::Idle;
+                keyword_refresh_blocked = true;
+                keyword_pick_wait = 0;
+                return wait(kStateBuy, "buy: keyword refresh did not open", 400);
+            }
+            return wait(kStateBuy, "buy: waiting for the keyword dialog", 400);
+        }
+
+        if (keyword_phase == KeywordRefreshPhase::Confirm) {
+            AnchorMatch confirm;
+            if (find(kRefreshKeywordConfirm, &confirm)) {
+                keyword_phase = KeywordRefreshPhase::Verify;
+                keyword_pick_wait = 0;
+                return tap(kStateBuy, kRefreshKeywordConfirm, tapX(confirm),
+                           tapY(confirm), "confirm the keyword refresh");
+            }
+            AnchorMatch keyword;
+            if (find(keywordId(), &keyword)) {
+                keyword_phase = KeywordRefreshPhase::PickKeyword;
+                keyword_pick_wait = 0;
+                return tap(kStateBuy, keywordId(), tapX(keyword), tapY(keyword),
+                           "re-select the shop keyword");
+            }
+            // Dialog gone before the confirm tap: let Verify decide.
+            keyword_phase = KeywordRefreshPhase::Verify;
+            keyword_pick_wait = 0;
+            return wait(kStateBuy, "buy: verifying the keyword refresh", 400);
+        }
+
+        // Verify: the confirm must disappear before the refresh counts.
+        AnchorMatch confirm;
+        if (find(kRefreshKeywordConfirm, &confirm)) {
+            if (keyword_cycles < 3) {
+                // Bounded upstream retry (keyword -> confirm) while it sticks.
+                ++keyword_cycles;
+                keyword_phase = KeywordRefreshPhase::PickKeyword;
+                keyword_pick_wait = 0;
+                keyword_misses = 0;
+                return wait(kStateBuy, "buy: keyword refresh retry", 400);
+            }
+            keyword_phase = KeywordRefreshPhase::Idle;
+            keyword_refresh_blocked = true;
+            keyword_cycles = 0;
+            keyword_misses = 0;
+            return tap(kStateBuy, std::string(), blank_x, blank_y,
+                       "dismiss the stuck keyword refresh dialog");
+        }
+        // Confirmed: only now spend one keyword-refresh budget unit.
+        ++keyword_refreshes;
+        keyword_phase = KeywordRefreshPhase::Idle;
+        keyword_cycles = 0;
+        keyword_misses = 0;
+        keyword_pick_wait = 0;
+        return wait(kStateBuy, "buy: keyword refresh applied", 300);
+    }
+
+    std::optional<ShopAction> stepBuy(const MirrorTeamConfig& cfg) {
+        if (buy_done) return std::nullopt;
+
+        // A keyword-refresh dialog owns the frame until it closes cleanly.
+        if (auto action = stepKeywordRefresh()) return *action;
+
+        // Pending purchase dialogs take priority over everything else.
+        AnchorMatch ego_confirm;
+        if (find(kEgoGiftConfirm, &ego_confirm)) {
+            buy_pending = false;
+            purchase_taps = 0;
+            pending_wait = 0;
+            return tap(kStateBuy, kEgoGiftConfirm, tapX(ego_confirm),
+                       tapY(ego_confirm), "confirm the purchased gift");
+        }
+        AnchorMatch purchase;
+        if (find(kPurchase, &purchase) && buy_pending) {
+            if (purchase_taps < 1) {
+                ++purchase_taps;
+                ++buy_taps;
+                return tap(kStateBuy, kPurchase, tapX(purchase), tapY(purchase),
+                           "press purchase");
+            }
+            // The shelf tap never opened the purchase dialog; give up on it.
+            buy_pending = false;
+            purchase_taps = 0;
+        }
+
+        if (buy_taps >= 30) {
+            buy_done = true;
+            return std::nullopt;
+        }
+
+        std::optional<ShopAction> action;
+        if (buyCandidate(&action)) return *action;
+
+        // Nothing on the shelf: settle the pending selection (if any) first.
+        if (buy_pending) {
+            if (++pending_wait > 3) {
+                buy_pending = false;
+                pending_wait = 0;
+            } else {
+                return wait(kStateBuy, "buy: waiting for the purchase dialog",
+                            500);
+            }
+        }
+
+        const int cost = readMoney(kMyMoneyBBox);
+
+        // Keyword refresh first (300+), then the normal refresh (200+).
+        if (!keyword_refresh_blocked &&
+            keyword_refreshes < cfg.max_keyword_refresh &&
+            (cost < 0 || cost >= 300)) {
+            AnchorMatch refresh;
+            if (find(kRefreshKeyword, &refresh)) {
+                // Enter the dialog FSM; the budget is only spent after Verify.
+                keyword_phase = KeywordRefreshPhase::PickKeyword;
+                keyword_pick_wait = 0;
+                keyword_misses = 0;
+                keyword_cycles = 0;
+                return tap(kStateBuy, kRefreshKeyword, tapX(refresh),
+                           tapY(refresh), "refresh the shop keywords");
+            }
+        }
+        if (normal_refreshes < cfg.max_normal_refresh &&
+            (cost < 0 || cost >= 200)) {
+            AnchorMatch refresh;
+            if (find(kRefresh, &refresh)) {
+                ++normal_refreshes;
+                return tap(kStateBuy, kRefresh, tapX(refresh), tapY(refresh),
+                           "refresh the shop");
+            }
+        }
+
+        buy_done = true;
+        return std::nullopt;
+    }
+
+    // ---- Fuse -----------------------------------------------------------
+
+    std::string keywordId() const {
+        const int archetype = team != nullptr ? team->archetype : 0;
+        return "mirror/shop/keyword/keyword_" +
+               std::string(MirrorTeamConfig::archetypeName(archetype));
+    }
+
+    std::string enhanceGiftId() const {
+        const int archetype = team != nullptr ? team->archetype : 0;
+        return "mirror/shop/enhance_gifts/" +
+               std::string(MirrorTeamConfig::archetypeName(archetype));
+    }
+
+    /// Genuine in-panel anchors only. `kFuseLabel` is deliberately excluded: it
+    /// is a 14x44 full-frame crop that also matches the shop shelf's vertical
+    /// dividers, which previously made the FSM believe the panel was open and
+    /// skip `FusePhase::Open` entirely.
+    bool fusePanelOpen() {
+        return find(kFuseToSelectKeyword) || find(kFuseGiftConfirm) ||
+               find(kFuseNinety) || find(kFuseEgoGift);
+    }
+
+    /// Taps one gift inside the open fusion panel: the archetype's formula
+    /// results first, then discardables. Never `fuse_label` — it matches the
+    /// shelf's vertical dividers, not a gift row.
+    std::optional<ShopAction> fusePickAction() {
+        const int archetype = team != nullptr ? team->archetype : 0;
+        for (const std::string& path : rules.fusion_result) {
+            if (!fusionResultMatches(path, archetype)) continue;
+            AnchorMatch gift;
+            if (!find(path, &gift)) continue;
+            if (nearMark(fuse_marks, path, tapX(gift), tapY(gift))) continue;
+            noteMark(fuse_marks, path, tapX(gift), tapY(gift));
+            ++fuse_picks;
+            return tap(kStateFuse, path, tapX(gift), tapY(gift),
+                       "pick a formula gift for fusion");
+        }
+        for (const std::string& id : rules.must_be_abandoned) {
+            AnchorMatch gift;
+            if (!find(id, &gift)) continue;
+            if (nearMark(fuse_marks, id, tapX(gift), tapY(gift))) continue;
+            noteMark(fuse_marks, id, tapX(gift), tapY(gift));
+            ++fuse_picks;
+            return tap(kStateFuse, id, tapX(gift), tapY(gift),
+                       "pick a discardable gift for fusion");
+        }
+        return std::nullopt;
+    }
+
+    /// A cycle ends either in a collected gift (`success`) or in a timeout.
+    /// `fuse_tries` bounds *every* attempt; `fuse_cycles` counts successes only,
+    /// so a broken frame can never make a stalled panel look productive.
+    void completeFuseCycle(bool success) {
+        ++fuse_tries;
+        if (success) ++fuse_cycles;
+        fuse_picks = 0;
+        fuse_keyword_selected = false;
+        fuse_wait = 0;
+        fuse_marks.clear();
+        if (fuse_cycles >= 3 || fuse_tries >= 4) {
+            fuse_done = true;
+            return;
+        }
+        if (!success) {
+            // The panel is open but stuck: leave it instead of retrying forever.
+            fuse_phase = FusePhase::ExitPanel;
+            fuse_exit_taps = 0;
+            return;
+        }
+        // Back to the open panel so the next cycle re-opens the fuse tab.
+        fuse_phase = FusePhase::Open;
+    }
+
+    std::optional<ShopAction> stepFuse(const MirrorTeamConfig& cfg) {
+        (void)cfg;
+        if (fuse_done) return std::nullopt;
+
+        for (int guard = 0; guard < 12; ++guard) {
+            switch (fuse_phase) {
+                case FusePhase::Open: {
+                    if (fusePanelOpen()) {
+                        fuse_entered_panel = true;
+                        fuse_phase = FusePhase::Keyword;
+                        fuse_wait = 0;
+                        continue;
+                    }
+                    AnchorMatch open;
+                    if (fuse_open_taps < 4 && find(kFuseGift, &open)) {
+                        ++fuse_open_taps;
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseGift, tapX(open), tapY(open),
+                                   "open the gift fusion panel");
+                    }
+                    if (++fuse_wait > 4) {
+                        // The fusion tab never opened: do not stall the visit.
+                        fuse_done = true;
+                        return std::nullopt;
+                    }
+                    return wait(kStateFuse, "fuse: waiting for the fusion tab");
+                }
+                case FusePhase::Keyword: {
+                    if (!fuse_keyword_selected) {
+                        AnchorMatch keyword;
+                        if (find(keywordId(), &keyword)) {
+                            fuse_keyword_selected = true;
+                            fuse_wait = 0;
+                            return tap(kStateFuse, keywordId(), tapX(keyword),
+                                       tapY(keyword), "select the fusion keyword");
+                        }
+                    }
+                    AnchorMatch confirm;
+                    if (find(kFuseGiftConfirm, &confirm)) {
+                        // The confirm only exists after a keyword was selected.
+                        fuse_keyword_selected = true;
+                        fuse_phase = FusePhase::PickGifts;
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseGiftConfirm, tapX(confirm),
+                                   tapY(confirm), "confirm the fusion keyword");
+                    }
+                    AnchorMatch select;
+                    if (!fuse_keyword_selected &&
+                        find(kFuseToSelectKeyword, &select)) {
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseToSelectKeyword,
+                                   tapX(select), tapY(select),
+                                   "open the keyword selector");
+                    }
+                    if (fuse_keyword_selected ||
+                        (fuse_entered_panel && find(kFuseNinety))) {
+                        fuse_phase = FusePhase::PickGifts;
+                        fuse_wait = 0;
+                        continue;
+                    }
+                    // The keyword was already set in-game and no selector is
+                    // rendered: advance only inside a genuinely open panel.
+                    if (++fuse_wait > 4 && fusePanelOpen()) {
+                        fuse_phase = FusePhase::PickGifts;
+                        fuse_wait = 0;
+                        continue;
+                    }
+                    AnchorMatch open;
+                    if (fuse_open_taps < 4 && find(kFuseGift, &open)) {
+                        ++fuse_open_taps;
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseGift, tapX(open), tapY(open),
+                                   "open the gift fusion panel");
+                    }
+                    if (fuse_wait > 6) {
+                        fuse_done = true;
+                        return std::nullopt;
+                    }
+                    return wait(kStateFuse, "fuse: waiting for the keyword panel");
+                }
+                case FusePhase::PickGifts: {
+                    AnchorMatch done;
+                    if (find(kFuseNinety, &done)) {
+                        fuse_phase = FusePhase::PressFuse;
+                        fuse_wait = 0;
+                        continue;
+                    }
+                    AnchorMatch ego_confirm;
+                    if (find(kEgoGiftConfirm, &ego_confirm)) {
+                        completeFuseCycle(true);
+                        return tap(kStateFuse, kEgoGiftConfirm, tapX(ego_confirm),
+                                   tapY(ego_confirm), "confirm the fused gift");
+                    }
+                    if (fuse_picks < 3) {
+                        if (auto action = fusePickAction()) return *action;
+                    }
+                    fuse_phase = FusePhase::PressFuse;
+                    fuse_wait = 0;
+                    continue;
+                }
+                case FusePhase::PressFuse: {
+                    AnchorMatch fuse_button;
+                    if (find(kFuseEgoGift, &fuse_button)) {
+                        fuse_phase = FusePhase::ConfirmKeyword;
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseEgoGift, tapX(fuse_button),
+                                   tapY(fuse_button), "fuse the gifts");
+                    }
+                    if (++fuse_wait > 8) {
+                        completeFuseCycle(false);
+                        continue;
+                    }
+                    return wait(kStateFuse, "fuse: waiting for the fuse button");
+                }
+                case FusePhase::ConfirmKeyword: {
+                    AnchorMatch confirm;
+                    if (find(kFuseGiftConfirm, &confirm)) {
+                        fuse_phase = FusePhase::ConfirmGift;
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseGiftConfirm, tapX(confirm),
+                                   tapY(confirm), "confirm the fusion");
+                    }
+                    AnchorMatch ego_confirm;
+                    if (find(kEgoGiftConfirm, &ego_confirm)) {
+                        completeFuseCycle(true);
+                        return tap(kStateFuse, kEgoGiftConfirm, tapX(ego_confirm),
+                                   tapY(ego_confirm), "confirm the fused gift");
+                    }
+                    if (++fuse_wait > 8) {
+                        completeFuseCycle(false);
+                        continue;
+                    }
+                    return wait(kStateFuse, "fuse: waiting for the fusion confirm");
+                }
+                case FusePhase::ConfirmGift: {
+                    AnchorMatch ego_confirm;
+                    if (find(kEgoGiftConfirm, &ego_confirm)) {
+                        completeFuseCycle(true);
+                        return tap(kStateFuse, kEgoGiftConfirm, tapX(ego_confirm),
+                                   tapY(ego_confirm), "collect the fused gift");
+                    }
+                    AnchorMatch confirm;
+                    if (find(kFuseGiftConfirm, &confirm)) {
+                        fuse_wait = 0;
+                        return tap(kStateFuse, kFuseGiftConfirm, tapX(confirm),
+                                   tapY(confirm), "confirm the fusion");
+                    }
+                    if (++fuse_wait > 8) {
+                        completeFuseCycle(false);
+                        continue;
+                    }
+                    return wait(kStateFuse, "fuse: waiting for the fused gift");
+                }
+                case FusePhase::ExitPanel: {
+                    if (!fusePanelOpen()) {
+                        fuse_done = true;
+                        return std::nullopt;
+                    }
+                    AnchorMatch ret;
+                    if (find(kReturn, &ret)) {
+                        ++fuse_exit_taps;
+                        if (fuse_exit_taps >= 3) fuse_done = true;
+                        return tap(kStateFuse, kReturn, tapX(ret), tapY(ret),
+                                   "leave the fusion panel");
+                    }
+                    if (++fuse_exit_taps > 3) {
+                        fuse_done = true;
+                        return std::nullopt;
+                    }
+                    const int fw = frame.width > 0 ? frame.width : 1280;
+                    const int fh = frame.height > 0 ? frame.height : 720;
+                    return tap(kStateFuse, std::string(),
+                               static_cast<int>(std::lround(fw * 0.05)),
+                               static_cast<int>(std::lround(fh * 0.05)),
+                               "dismiss the fusion panel");
+                }
+            }
+        }
+        return wait(kStateFuse, "fuse: settling");
+    }
+
+    // ---- Enhance --------------------------------------------------------
+
+    bool isEnhanced(int x, int y) const {
+        for (const auto& position : enhanced_positions) {
+            if (std::abs(position.first - x) <= 24 &&
+                std::abs(position.second - y) <= 24) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::optional<ShopAction> stepEnhance(const MirrorTeamConfig& cfg) {
+        (void)cfg;
+        if (enhance_done) return std::nullopt;
+
+        // `power_up_confirm` is only meaningful right after `power_up_assets`
+        // was tapped; probing it unconditionally tapped stale dialogs.
+        if (enhance_await_confirm) {
+            AnchorMatch confirm;
+            if (find(kPowerUpConfirm, &confirm)) {
+                ++enhancements;
+                enhance_await_confirm = false;
+                enhance_wait = 0;
+                if (enhancements >= 4) enhance_closing = true;
+                return tap(kStateEnhance, kPowerUpConfirm, tapX(confirm),
+                           tapY(confirm), "confirm the gift power-up");
+            }
+            if (++enhance_wait > 3) {
+                enhance_await_confirm = false;
+                enhance_wait = 0;
+            } else {
+                return wait(kStateEnhance,
+                            "enhance: waiting for the power-up confirm", 400);
+            }
+        }
+
+        if (!enhance_panel_open) {
+            AnchorMatch entry;
+            if (find(kEnhanceEntry, &entry)) {
+                enhance_panel_open = true;
+                enhance_wait = 0;
+                return tap(kStateEnhance, kEnhanceEntry, tapX(entry), tapY(entry),
+                           "open the gift enhancement panel");
+            }
+            if (++enhance_wait > 10) {
+                enhance_done = true;
+                return std::nullopt;
+            }
+            return wait(kStateEnhance,
+                        "enhance: waiting for the enhancement tab");
+        }
+
+        // Closing (`in_shop.py:1050-1060` + `mouse_click_blank`): once the
+        // budget is spent (or nothing is left to enhance), leave the panel
+        // before advancing to Leave. At most two close taps.
+        if (enhance_closing || enhancements >= 4 || enhance_stale >= 2) {
+            enhance_closing = true;
+            AnchorMatch ret;
+            if (find(kReturn, &ret)) {
+                ++enhance_close_taps;
+                if (enhance_close_taps >= 2) enhance_done = true;
+                return tap(kStateEnhance, kReturn, tapX(ret), tapY(ret),
+                           "close the enhancement panel");
+            }
+            const bool controls = find(kPowerUp) || find(kSortButton);
+            if (controls && enhance_close_taps < 2) {
+                ++enhance_close_taps;
+                if (enhance_close_taps >= 2) enhance_done = true;
+                const int fw = frame.width > 0 ? frame.width : 1280;
+                const int fh = frame.height > 0 ? frame.height : 720;
+                return tap(kStateEnhance, std::string(),
+                           static_cast<int>(std::lround(fw * 0.05)),
+                           static_cast<int>(std::lround(fh * 0.05)),
+                           "dismiss the enhancement panel");
+            }
+            enhance_done = true;
+            return std::nullopt;
+        }
+
+        // Optional level sort, once: sort button then the `+200*scale` row.
+        if (!enhance_sort_done) {
+            enhance_sort_done = true;
+            AnchorMatch sort;
+            if (find(kSortButton, &sort)) {
+                enhance_sort_x = tapX(sort);
+                enhance_sort_y = tapY(sort);
+                enhance_sort_pending = true;
+                return tap(kStateEnhance, kSortButton, enhance_sort_x,
+                           enhance_sort_y, "sort the enhancement gift list");
+            }
+        }
+        if (enhance_sort_pending) {
+            enhance_sort_pending = false;
+            return tap(kStateEnhance, kSortButton, enhance_sort_x,
+                       enhance_sort_y + scaledUpstream(200, frame.height),
+                       "select the level sort row");
+        }
+
+        if (!enhance_gift_selected) {
+            const int fw = frame.width > 0 ? frame.width : 1280;
+            const int fh = frame.height > 0 ? frame.height : 720;
+            const int left = static_cast<int>(std::lround(0.5151 * fw));
+            const int top = static_cast<int>(std::lround(0.3380 * fh));
+            const int right = static_cast<int>(std::lround(0.8844 * fw));
+            // Live Enhance gifts sit at y ≈ 0.80-0.88 * height (≈ 570-630 at
+            // 720p). The upstream 0.7130 cut-off hid the whole live grid.
+            const int bottom = static_cast<int>(std::lround(0.88 * fh));
+
+            std::vector<AnchorMatch> usable;
+            for (const AnchorMatch& gift : findAll(enhanceGiftId())) {
+                const int x = tapX(gift);
+                const int y = tapY(gift);
+                if (x < left || x > right || y < top || y > bottom) continue;
+                if (isEnhanced(x, y)) continue;
+                usable.push_back(gift);
+            }
+            std::sort(usable.begin(), usable.end(),
+                      [](const AnchorMatch& a, const AnchorMatch& b) {
+                          if (tapY(a) != tapY(b)) return tapY(a) < tapY(b);
+                          return tapX(a) < tapX(b);
+                      });
+            if (!usable.empty()) {
+                const AnchorMatch& gift = usable.front();
+                enhanced_positions.emplace_back(tapX(gift), tapY(gift));
+                enhance_gift_selected = true;
+                enhance_stale = 0;
+                enhance_wait = 0;
+                return tap(kStateEnhance, enhanceGiftId(), tapX(gift),
+                           tapY(gift), "select a gift to enhance");
+            }
+
+            if (++enhance_stale >= 2) {
+                enhance_closing = true;
+                return wait(kStateEnhance,
+                            "enhance: no more gifts to enhance", 300);
+            }
+            return wait(kStateEnhance,
+                        "enhance: no more gifts in the scan region");
+        }
+
+        // A gift is selected: power it up, then (only then) the confirm.
+        AnchorMatch power;
+        if (find(kPowerUp, &power)) {
+            enhance_gift_selected = false;
+            enhance_await_confirm = true;
+            enhance_wait = 0;
+            return tap(kStateEnhance, kPowerUp, tapX(power), tapY(power),
+                       "power up the selected gift");
+        }
+        if (++enhance_wait > 3) {
+            enhance_gift_selected = false;
+            enhance_wait = 0;
+            if (++enhance_stale >= 2) enhance_closing = true;
+            return wait(kStateEnhance, "enhance: power-up did not open", 300);
+        }
+        return wait(kStateEnhance, "enhance: waiting for the power-up button",
+                    400);
+    }
+
+    // ---- Leave ----------------------------------------------------------
+
+    /// Returns `nullopt` when the leave control never appears: the visit is
+    /// reset and control goes back to `runMirror()`'s recovery ladder instead
+    /// of spinning here forever.
+    std::optional<ShopAction> stepLeave() {
+        AnchorMatch confirm;
+        if (find(kLeaveConfirm, &confirm)) {
+            leave_waits = 0;
+            return tap(kStateLeave, kLeaveConfirm, tapX(confirm), tapY(confirm),
+                       "confirm leaving the mirror shop");
+        }
+        AnchorMatch leave;
+        if (find(kLeave, &leave)) {
+            leave_waits = 0;
+            return tap(kStateLeave, kLeave, tapX(leave), tapY(leave),
+                       "leave the mirror shop");
+        }
+        if (++leave_waits > 15) {
+            resetAll();
+            return std::nullopt;
+        }
+        return wait(kStateLeave, "mirror shop: waiting for the leave button");
+    }
+
+    void resetAll() {
+        stage = Stage::SkillReplace;
+        visit_active = false;
+        skill_done = false;
+        heal_done = false;
+        heal_tapped = false;
+        sell_done = false;
+        buy_done = false;
+        fuse_done = false;
+        enhance_done = false;
+
+        skill_slot = 0;
+        skill_mode_step = 0;
+        skill_coins_tapped = 0;
+        skill_confirms = 0;
+        skill_entry_taps = 0;
+        skill_wait = 0;
+
+        heal_wait = 0;
+
+        sell_mode_open = false;
+        sell_dragged = false;
+        sell_item_pending = false;
+        sell_pending_ticks = 0;
+        sell_purchases = 0;
+        sell_marks.clear();
+
+        buy_pending = false;
+        purchase_taps = 0;
+        pending_wait = 0;
+        buy_taps = 0;
+        keyword_refreshes = 0;
+        normal_refreshes = 0;
+        keyword_phase = KeywordRefreshPhase::Idle;
+        keyword_pick_wait = 0;
+        keyword_misses = 0;
+        keyword_cycles = 0;
+        keyword_refresh_blocked = false;
+        buy_marks.clear();
+
+        fuse_phase = FusePhase::Open;
+        fuse_cycles = 0;
+        fuse_tries = 0;
+        fuse_picks = 0;
+        fuse_keyword_selected = false;
+        fuse_entered_panel = false;
+        fuse_open_taps = 0;
+        fuse_exit_taps = 0;
+        fuse_wait = 0;
+        fuse_marks.clear();
+
+        enhance_panel_open = false;
+        enhance_sort_done = false;
+        enhance_sort_pending = false;
+        enhance_sort_x = 0;
+        enhance_sort_y = 0;
+        enhance_gift_selected = false;
+        enhance_await_confirm = false;
+        enhance_closing = false;
+        enhance_close_taps = 0;
+        enhancements = 0;
+        enhance_stale = 0;
+        enhance_wait = 0;
+        enhanced_positions.clear();
+
+        leave_waits = 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// MirrorShopController
+// ---------------------------------------------------------------------------
+
+MirrorShopController::MirrorShopController() : impl_(std::make_unique<Impl>()) {}
+MirrorShopController::~MirrorShopController() = default;
+
+void MirrorShopController::resetVisit() { impl_->resetAll(); }
+
+void MirrorShopController::loadRules(const std::string& resource_dir) {
+    impl_->rules = ShopRules::loadFromDir(resource_dir);
+}
+
+const ShopRules& MirrorShopController::rules() const noexcept {
+    return impl_->rules;
+}
+
+void MirrorShopController::setOcrSource(const ShopOcrSource* source) noexcept {
+    impl_->ocr_source = source;
+}
+
+bool MirrorShopController::visitActive() const noexcept {
+    return impl_->visit_active;
+}
+
+std::string MirrorShopController::stageName() const {
+    return stageStateName(impl_->stage);
+}
+
+bool MirrorShopController::dialogVisible() const {
+    if (impl_->source == nullptr && impl_->anchors == nullptr) return false;
+    return impl_->dialogVisible();
+}
+
+bool MirrorShopController::dialogVisible(
+    const FrameView& frame, const MirrorTeamConfig& team, AnchorEngine& anchors,
+    const TaskAnchorSource* override_source) const {
+    impl_->bind(frame, anchors, override_source, impl_->ocr);
+    impl_->team = &team;
+    return impl_->dialogVisible();
+}
+
+ShopAction MirrorShopController::step(const FrameView& frame,
+                                      const MirrorTeamConfig& team, int floor,
+                                      AnchorEngine& anchors,
+                                      const TaskAnchorSource* override_source,
+                                      OcrEngine* ocr) {
+    Impl& d = *impl_;
+    d.bind(frame, anchors, override_source, ocr);
+    d.team = &team;
+
+    // A shop modal (keyword refresh / power-up / fusion panels) may cover
+    // `shop_coins_assets` and every panel anchor. Treating that as "left the
+    // shop" used to `resetAll()` mid-dialog and wipe the refresh sub-state.
+    if (!d.shopVisible() && !d.dialogVisible()) {
+        d.resetAll();
+        ShopAction action;
+        action.handled = false;
+        action.state = stageStateName(d.stage);
+        action.action = "wait";
+        action.wait_ms = kWaitMs;
+        action.message = "not on a mirror shop screen";
+        return action;
+    }
+    d.visit_active = true;
+
+    // `ignore_shop[floor - 1]`: straight to Leave, every other stage skipped.
+    if (floor >= 1 && floor <= 5 &&
+        team.ignore_shop[static_cast<std::size_t>(floor - 1)]) {
+        d.stage = Stage::Leave;
+    }
+
+    for (int guard = 0; guard < 16; ++guard) {
+        switch (d.stage) {
+            case Stage::SkillReplace: {
+                if (!team.skill_replace_enabled) {
+                    d.stage = Stage::Heal;
+                    continue;
+                }
+                if (auto action = d.stepSkill(team)) return *action;
+                d.stage = Stage::Heal;
+                continue;
+            }
+            case Stage::Heal: {
+                if (!team.shop_heal) {
+                    d.stage = Stage::Sell;
+                    continue;
+                }
+                if (auto action = d.stepHeal(team)) return *action;
+                d.stage = Stage::Sell;
+                continue;
+            }
+            case Stage::Sell: {
+                if (!team.shop_sell || team.shop_strategy != 0) {
+                    d.stage = Stage::Buy;
+                    continue;
+                }
+                if (auto action = d.stepSell(team)) return *action;
+                d.stage = Stage::Buy;
+                continue;
+            }
+            case Stage::Buy: {
+                if (!team.shop_buy) {
+                    d.stage = Stage::Fuse;
+                    continue;
+                }
+                if (auto action = d.stepBuy(team)) return *action;
+                d.stage = Stage::Fuse;
+                continue;
+            }
+            case Stage::Fuse: {
+                if (!team.shop_fuse || team.shop_strategy < 1) {
+                    d.stage = Stage::Enhance;
+                    continue;
+                }
+                if (auto action = d.stepFuse(team)) return *action;
+                d.stage = Stage::Enhance;
+                continue;
+            }
+            case Stage::Enhance: {
+                const bool aggressive_only =
+                    team.shop_strategy == 2 && team.aggressive_fusion_only;
+                if (!team.shop_enhance || aggressive_only) {
+                    d.stage = Stage::Leave;
+                    continue;
+                }
+                if (auto action = d.stepEnhance(team)) return *action;
+                d.stage = Stage::Leave;
+                continue;
+            }
+            case Stage::Leave: {
+                if (auto action = d.stepLeave()) return *action;
+                ShopAction action;
+                action.handled = false;
+                action.state = kStateLeave;
+                action.action = "wait";
+                action.wait_ms = kWaitMs;
+                action.message =
+                    "mirror shop: leave control missing; visit reset";
+                return action;
+            }
+        }
+    }
+    return d.wait(stageStateName(d.stage), "mirror shop: stage loop guard");
+}
+}  // namespace aalc
