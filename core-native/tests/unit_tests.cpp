@@ -4105,8 +4105,10 @@ void testMirrorMapBusReachability() {
     CHECK_EQ(decision.y, 600);
 }
 
-/// A bus far from its anchor is dragged to `(80*s, 690*s) = (40, 345)` with
+/// A bus far from its anchor is dragged to `(400*s, 690*s) = (200, 345)` with
 /// upstream's `drag_time = 1.5` (1500 ms), at most five times per map entry.
+/// The 200 px left cushion keeps the ~1.3x Unity ScrollRect drag gain from
+/// throwing the bus off the left edge (the old `(40, 345)` target did).
 void testMirrorMapCameraDragUsesUpstreamTiming() {
     AnchorEngine engine(std::string("C:/aalc-test-root"));
     CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
@@ -4135,7 +4137,7 @@ void testMirrorMapCameraDragUsesUpstreamTiming() {
     CHECK_EQ(decision.anchor, std::string("mirror/mybus_default_distance"));
     CHECK_EQ(decision.x, 900);
     CHECK_EQ(decision.y, 200);
-    CHECK_EQ(decision.x2, 40);
+    CHECK_EQ(decision.x2, 200);
     CHECK_EQ(decision.y2, 345);
     CHECK_EQ(decision.swipe_duration_ms, 1500);
     CHECK_EQ(bridge.swipes.size(), std::size_t{1});
@@ -4189,8 +4191,8 @@ void testMirrorMapCameraDragUsesUpstreamTiming() {
 }
 
 /// No bus on the map page: detections are NEVER tapped (the live-phone
-/// `[160, 223]` / `[366, 184]` phantom taps). Two gentle pans run first, then
-/// the page waits without refreshing the stall clock.
+/// `[160, 223]` / `[366, 184]` phantom taps). A six-step multi-direction pan
+/// ladder runs first, then the page waits without refreshing the stall clock.
 void testMirrorMapNoBusNeverTapsBogusNode() {
     AnchorEngine engine(std::string("C:/aalc-test-root"));
     CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
@@ -4221,7 +4223,7 @@ void testMirrorMapNoBusNeverTapsBogusNode() {
     aalc::TaskStep decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
     CHECK_EQ(decision.state, std::string("MIRROR_MAP_RECENTER"));
-    // The first two ticks pan (a gentle drag), never tapping anything.
+    // Miss 1 pans (a full-width recovery drag), never tapping anything.
     CHECK_EQ(decision.action, std::string("swipe"));
     CHECK_EQ(decision.swipe_duration_ms, 1200);
 
@@ -4229,6 +4231,13 @@ void testMirrorMapNoBusNeverTapsBogusNode() {
                           ScriptStep{map, nodes, "", "", 0});
     CHECK_EQ(decision.action, std::string("swipe"));
     CHECK_EQ(decision.swipe_duration_ms, 1200);
+
+    // Misses 3..6 finish the six-pan ladder (up, down, left, left).
+    for (int tick = 0; tick < 4; ++tick) {
+        decision = feedScreen(script, runner, now_ms, frame,
+                              ScriptStep{map, nodes, "", "", 0});
+        CHECK_EQ(decision.action, std::string("swipe"));
+    }
 
     // Past the pan budget the page waits; it never taps and never refreshes the
     // stall clock (so a genuinely wedged map reaches STALL_RECOVERY).
@@ -4245,6 +4254,69 @@ void testMirrorMapNoBusNeverTapsBogusNode() {
     now_ms += 200'000;  // past `stall_timeout_sec`
     decision = runner.step(frame);
     CHECK_EQ(decision.state, std::string("STALL_RECOVERY"));
+    runner.stop();
+}
+
+/// Live-phone regression (21:16:53-21:17:04): `MIRROR_MAP_RECENTER` scaled the
+/// 720p pan constants by `s = fh / 1440 = 0.5`, producing a tiny 260 px
+/// `[120,180] -> [380,180]` swipe that immediately undid itself. The ladder is
+/// now a full-width 6-step multi-direction recovery: two right, up, down, left,
+/// left, authored in 720p and scaled by `fh / 720`.
+void testMirrorMapRecenterUses720pMultidirectionPans() {
+    AnchorEngine engine(std::string("C:/aalc-test-root"));
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+    aalc::TaskConfig config;
+    CHECK(runner.start("mirror_dungeon", config));
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    const ScriptedAnchors::Screen map = {
+        {"mirror/road_in_mir/legend_assets", {1218, 90, 0.93f}},
+    };
+
+    std::vector<aalc::TaskStep> pans;
+    for (int tick = 0; tick < 6; ++tick) {
+        const aalc::TaskStep decision = feedScreen(
+            script, runner, now_ms, frame, ScriptStep{map, {}, "", "", 0});
+        CHECK_EQ(decision.state, std::string("MIRROR_MAP_RECENTER"));
+        CHECK_EQ(decision.action, std::string("swipe"));
+        CHECK_EQ(decision.swipe_duration_ms, 1200);
+        pans.push_back(decision);
+    }
+    CHECK_EQ(bridge.swipes.size(), std::size_t{6});
+
+    // Miss 1: a FULL 720p-width pan right at mid height - not the 260 px
+    // `[120,180] -> [380,180]` top-left drag the double scale produced.
+    CHECK_EQ(pans[0].x, 280);
+    CHECK_EQ(pans[0].y, 360);
+    CHECK_EQ(pans[0].x2, 820);
+    CHECK_EQ(pans[0].y2, 360);
+    CHECK(pans[0].x2 - pans[0].x >= 400);
+    // Miss 2: right again (a bus more than one screen off the left edge).
+    CHECK(pans[1].x2 > pans[1].x);
+    // Miss 3/4: vertical up then down (a bus clipped at the bottom/top edge).
+    CHECK_EQ(pans[2].x, pans[2].x2);
+    CHECK(pans[2].y2 < pans[2].y);
+    CHECK_EQ(pans[3].x, pans[3].x2);
+    CHECK(pans[3].y2 > pans[3].y);
+    // Miss 5/6: left (a bus that overshot the right edge).
+    CHECK(pans[4].x2 < pans[4].x);
+    CHECK(pans[5].x2 < pans[5].x);
+
+    // Past the six-pan ladder the page waits, never tapping a bogus node.
+    const aalc::TaskStep after = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, {}, "", "", 0});
+    CHECK_EQ(after.state, std::string("MIRROR_MAP_RECENTER"));
+    CHECK_EQ(after.action, std::string("wait"));
+    CHECK(bridge.taps.empty());
     runner.stop();
 }
 
@@ -4268,13 +4340,14 @@ void testMirrorMapThreeRoadGeometryAndRetry() {
     std::vector<uint8_t> rgba;
     const FrameView frame = makeFlatFrame(rgba);
 
-    // Bus aligned at (40, 345). Road slots at s = 0.5:
-    //   mid  (290, 370) | down (290, 570) | up (290, 145).
+    // Bus aligned at (60, 345): inside the box `[120*s, 1040*s] x
+    // [440*s, 920*s]` = `[60, 520] x [220, 460]` at 720p.
+    // Road slots at s = 0.5: mid (310, 370) | down (310, 570) | up (310, 145).
     const ScriptedAnchors::Screen map = {
         {"mirror/road_in_mir/legend_assets", {200, 500, 0.93f}},
-        {"mirror/mybus_default_distance", {40, 345, 0.93f}},
+        {"mirror/mybus_default_distance", {60, 345, 0.93f}},
     };
-    // down (290,570) = event w3, mid (290,370) = battle w2, and bogus
+    // down (310,570) = event w3, mid (310,370) = battle w2, and bogus
     // `(160, 223)` (left of the bus column) must never be a tap target.
     const ScriptedAnchors::Multi nodes = {
         {"mirror/road_in_mir/event", {{290, 570, 0.93f}, {160, 223, 0.93f}}},
@@ -4282,7 +4355,7 @@ void testMirrorMapThreeRoadGeometryAndRetry() {
     };
     const ScriptedAnchors::Screen map_enter = {
         {"mirror/road_in_mir/legend_assets", {200, 500, 0.93f}},
-        {"mirror/mybus_default_distance", {40, 345, 0.93f}},
+        {"mirror/mybus_default_distance", {60, 345, 0.93f}},
         {"mirror/road_in_mir/enter_assets", {1000, 600, 0.93f}},
     };
 
@@ -4295,12 +4368,12 @@ void testMirrorMapThreeRoadGeometryAndRetry() {
     decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "tap", "", 0});
     CHECK_EQ(decision.anchor, std::string("mirror_node"));
-    CHECK_EQ(decision.x, 290);
+    CHECK_EQ(decision.x, 310);
     CHECK_EQ(decision.y, 570);
     CHECK(!tappedAny(bridge, 160, 223));
 
     // The down road does not connect: `enter_assets` never appears. After two
-    // waits the picker moves to the MID road (290, 370), never repeating down.
+    // waits the picker moves to the MID road (310, 370), never repeating down.
     decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
     CHECK_EQ(decision.action, std::string("wait"));
@@ -4310,7 +4383,7 @@ void testMirrorMapThreeRoadGeometryAndRetry() {
     decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "tap", "", 0});
     CHECK_EQ(decision.anchor, std::string("mirror_node"));
-    CHECK_EQ(decision.x, 290);
+    CHECK_EQ(decision.x, 310);
     CHECK_EQ(decision.y, 370);
     CHECK(!tappedAny(bridge, 160, 223));
 
@@ -4566,7 +4639,7 @@ void testMirrorMapNodeTapDoesNotStarveWatchdog() {
     // Bus aligned; one high-weight node on the down road that never connects.
     const ScriptedAnchors::Screen map = {
         {"mirror/road_in_mir/legend_assets", {200, 500, 0.93f}},
-        {"mirror/mybus_default_distance", {40, 345, 0.93f}},
+        {"mirror/mybus_default_distance", {60, 345, 0.93f}},
     };
     const ScriptedAnchors::Multi nodes = {
         {"mirror/road_in_mir/event", {{290, 570, 0.93f}}},
@@ -4718,6 +4791,62 @@ void testMirrorRewardCardAndAcquireGift() {
         }
         CHECK_EQ(select_taps, 2);
     }
+}
+
+/// Live-phone regression (21:17:24-21:18:13): an E.G.O gift popup ("获取 E.G.O
+/// 饰品") opened OVER the Mirror Map - `legend_assets` stayed visible at the
+/// top-right behind the dim while the bus was hidden. The map rung ran before
+/// the acquire-gift rung, stole every frame and panned into `bus lost`. Gift
+/// and reward modals must be checked BEFORE map navigation.
+void testMirrorEgoGiftPopupOverMapBeatsBusRecenter() {
+    AnchorEngine engine(std::string("C:/aalc-test-root"));
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+    aalc::TaskConfig config;
+    CHECK(runner.start("mirror_dungeon", config));
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    // Shape A: only the single acquired-gift confirm, over the map legend, and
+    // NO bus anywhere on screen (it is hidden under the modal).
+    const ScriptedAnchors::Screen gift_over_map = {
+        {"mirror/road_in_mir/legend_assets", {1218, 90, 0.93f}},
+        {"mirror/road_in_mir/ego_gift_get_confirm_assets", {640, 400, 0.93f}},
+    };
+
+    aalc::TaskStep decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{gift_over_map, {}, "tap", "", 0});
+    CHECK_EQ(decision.action, std::string("tap"));
+    CHECK_EQ(decision.state, std::string("MIRROR_ACQUIRE_GIFT"));
+    CHECK_EQ(decision.anchor,
+             std::string("mirror/road_in_mir/ego_gift_get_confirm_assets"));
+    CHECK_EQ(decision.x, 640);
+    CHECK_EQ(decision.y, 400);
+
+    // The confirm keeps getting tapped; the frame NEVER degrades into a
+    // bus-recenter pan while the modal is up.
+    for (int tick = 0; tick < 8; ++tick) {
+        decision = feedScreen(
+            script, runner, now_ms, frame, ScriptStep{gift_over_map, {}, "", "", 0});
+        CHECK(decision.state != "MIRROR_MAP_RECENTER");
+        CHECK_EQ(decision.action, std::string("tap"));
+        CHECK_EQ(decision.anchor,
+                 std::string("mirror/road_in_mir/ego_gift_get_confirm_assets"));
+    }
+    CHECK(bridge.swipes.empty());
+    int confirm_taps = 0;
+    for (const auto& tap : bridge.taps) {
+        if (tap.x == 640 && tap.y == 400) ++confirm_taps;
+    }
+    CHECK(confirm_taps >= 1);
+    runner.stop();
 }
 
 /// 5) Event check: the red low/very-low badges are blacked out first, so the
@@ -5923,6 +6052,8 @@ int main() {
         {"mirror_map_camera_drag_1500ms", testMirrorMapCameraDragUsesUpstreamTiming},
         {"mirror_map_no_bus_never_taps_bogus_node",
          testMirrorMapNoBusNeverTapsBogusNode},
+        {"mirror_map_recenter_uses_720p_multidirection_pans",
+         testMirrorMapRecenterUses720pMultidirectionPans},
         {"mirror_map_three_road_geometry_and_retry",
          testMirrorMapThreeRoadGeometryAndRetry},
         {"mirror_map_boss_at_right_scroll_edge",
@@ -5935,6 +6066,8 @@ int main() {
          testMirrorMapNodeTapDoesNotStarveWatchdog},
         {"mirror_keyboard_simple_pathing", testMirrorKeyboardSimplePathing},
         {"mirror_reward_card_and_acquire_gift", testMirrorRewardCardAndAcquireGift},
+        {"mirror_ego_gift_popup_over_map_beats_bus_recenter",
+         testMirrorEgoGiftPopupOverMapBeatsBusRecenter},
         {"mirror_event_check_red_blackout", testMirrorEventCheckRedBlackout},
         {"mirror_event_not_hijacked_by_acquire_gift",
          testMirrorEventNotHijackedByAcquireGift},

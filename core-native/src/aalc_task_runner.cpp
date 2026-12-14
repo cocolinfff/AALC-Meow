@@ -150,13 +150,30 @@ constexpr int kMirrorCameraEdgeStallLimit = 2;
 /// accept 0.6x..1.4x of that so a two-columns-away Boss is never clicked.
 constexpr float kMirrorBossColumnMinScale = 0.6f;
 constexpr float kMirrorBossColumnMaxScale = 1.4f;
-/// `!bus.found` recovery: two gentle pans (`(240,360) <-> (760,360)` at 720p),
-/// then a bounded number of settle ticks before the stall watchdog decides.
-constexpr int kMirrorBusMissPanLimit = 2;
-constexpr int kMirrorBusMissLimit = 5;
-constexpr int kMirrorPanFromX = 240;
-constexpr int kMirrorPanToX = 760;
-constexpr int kMirrorPanY = 360;
+/// `!bus.found` recovery: a 6-step multi-direction pan ladder (720p coords,
+/// scaled by `fh / 720`), then bounded settle ticks before the stall watchdog
+/// decides. A single direction can never pull back a bus that overshot by more
+/// than one screen, and a `road up/down` tap can leave the bus clipped at the
+/// top/bottom edge - so the ladder pans right twice, up, down, then left twice.
+struct MirrorRecenterPan {
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+};
+constexpr MirrorRecenterPan kMirrorBusMissPans[] = {
+    {280, 360, 820, 360},  // miss 1: pan right (left-overshot bus)
+    {280, 360, 820, 360},  // miss 2: pan right again (> one screen left)
+    {640, 560, 640, 180},  // miss 3: pan up (bottom-clipped bus)
+    {640, 180, 640, 560},  // miss 4: pan down (top-clipped bus)
+    {820, 360, 280, 360},  // miss 5: pan left (right-overshot bus)
+    {820, 360, 280, 360},  // miss 6: pan left again (> one screen right)
+};
+constexpr int kMirrorBusMissPanCount =
+    sizeof(kMirrorBusMissPans) / sizeof(kMirrorBusMissPans[0]);
+constexpr int kMirrorBusMissPanLimit = kMirrorBusMissPanCount;
+static_assert(kMirrorBusMissPanCount == 6, "one pan per bus miss");
+constexpr int kMirrorBusMissLimit = 8;
 constexpr int kMirrorPanMs = 1200;
 /// Upstream `battle.py` cap: 5 failed battles in a row -> restart the run.
 constexpr int kBattleFailLimit = 5;
@@ -4987,8 +5004,9 @@ struct TaskRunner::Impl {
     ///   * keyboard modes never tap a road stripe: simple = 2x DPAD_UP then
     ///     `enter_assets`; full navigation = DPAD_UP/DOWN towards the best node;
     ///   * visual pathing locates the bus over the WHOLE frame, drags the camera
-    ///     into the bottom-left anchor (`bus.y 675*s..700*s, bus.x < 150*s`) with
-    ///     upstream's 1.5 s gesture and at most five attempts, gathers
+    ///     into a comfortable alignment box (`bus.x 120*s..1040*s`,
+    ///     `bus.y 440*s..920*s`) with upstream's 1.5 s gesture aimed at
+    ///     `(400*s, 690*s)` and at most five attempts, gathers
     ///     `best.onnx` nodes (or the five node crops when ORT is absent), and taps
     ///     the next column as `bus + road[k]` for the three upstream slots
     ///     (`mid (500,50)`, `down (500,450)`, `up (500,-400)`), ranked by the
@@ -5183,24 +5201,30 @@ struct TaskRunner::Impl {
         if (!bus.found) {
             // Bus lost: NEVER fall back to unanchored YOLO detections. Those
             // tapped arbitrary left-of-bus pixels (`[160, 223]`, `[366, 184]`)
-            // on the live phone. A couple of gentle pans pull an overshot bus
+            // on the live phone. The 6-step pan ladder pulls an overshot bus
             // back on screen; past that the map page waits (without refreshing
             // the stall clock) and the stall watchdog relaunches the game.
             map_nodes.clear();
             map_nodes_scanned = false;
             ++map_bus_misses;
             if (map_bus_misses <= kMirrorBusMissPanLimit) {
-                // Pan 1: right -> left target pulled back into view is the
-                // "overshot left" case; pan 2 reverses it.
-                const bool leftward = (map_bus_misses % 2) == 0;
+                // The pan table is authored in 720p coordinates; scale by
+                // `fh / 720` (NOT the 1440p `s`, which halved the swipe and
+                // turned the recenter into a tiny `[120,180] -> [380,180]`
+                // top-left drag on the live phone, undoing itself each frame).
+                const float s720 = static_cast<float>(fh) / 720.0f;
+                const MirrorRecenterPan& pan =
+                    kMirrorBusMissPans[(map_bus_misses - 1) % kMirrorBusMissPanCount];
                 const int pan_x1 = static_cast<int>(std::lround(
-                    static_cast<double>(leftward ? kMirrorPanToX : kMirrorPanFromX) * s));
+                    static_cast<double>(pan.x1) * static_cast<double>(s720)));
+                const int pan_y1 = static_cast<int>(std::lround(
+                    static_cast<double>(pan.y1) * static_cast<double>(s720)));
                 const int pan_x2 = static_cast<int>(std::lround(
-                    static_cast<double>(leftward ? kMirrorPanFromX : kMirrorPanToX) * s));
-                const int pan_y =
-                    static_cast<int>(std::lround(static_cast<double>(kMirrorPanY) * s));
-                step = swipeStep("MIRROR_MAP_RECENTER", pan_x1, pan_y, pan_x2,
-                                 pan_y, 800,
+                    static_cast<double>(pan.x2) * static_cast<double>(s720)));
+                const int pan_y2 = static_cast<int>(std::lround(
+                    static_cast<double>(pan.y2) * static_cast<double>(s720)));
+                step = swipeStep("MIRROR_MAP_RECENTER", pan_x1, pan_y1, pan_x2,
+                                 pan_y2, 800,
                                  "bus lost: panning the mirror map to find it",
                                  kMirrorPanMs);
                 step.anchor = id::kMirrorMyBus;
@@ -5239,16 +5263,26 @@ struct TaskRunner::Impl {
         map_last_bus_y = bus.match.tap_y;
         map_have_bus_pos = true;
 
-        // Camera alignment: upstream `search_road.py` drags the bus into
-        // `y in [675*s, 700*s], x < 150*s` with `drag_time = 1.5` and at most
-        // `change_times = 5` attempts. At the map's RIGHT scroll edge (the Boss
-        // column) the horizontal target is unreachable, so measure the drags:
-        // two in a row that do not move the bus mean the boundary is reached,
-        // and dragging further only wastes 1.5 s per attempt (and can shift the
-        // Boss pixel a pending tap was aimed at).
-        const bool aligned = bus.match.tap_y > static_cast<int>(675.0f * s) &&
-                             bus.match.tap_y < static_cast<int>(700.0f * s) &&
-                             bus.match.tap_x < static_cast<int>(150.0f * s);
+        // Camera alignment: upstream `search_road.py` drags the bus into the
+        // bottom-left anchor, but on Android's Unity ScrollRect the drag gains
+        // ~1.3x and dragging to `x = 40` threw the bus off the LEFT edge
+        // (live phone 21:16:53: `[540,263] -> [40,345]`, bus lost). Only the
+        // next column (`bus.x + 250` at 720p) actually has to be on screen, so
+        // accept a comfortable box instead: `x in [120*s, 1040*s]` and
+        // `y in [440*s, 920*s]` (`[60,520] x [220,460]` at 720p), leaving
+        // room for `up = bus.y - 200` and `down = bus.y + 225` and a wide
+        // right margin for `mid = bus.x + 250`.
+        //
+        // `drag_time = 1.5` and at most `change_times = 5` attempts. At the
+        // map's RIGHT scroll edge (the Boss column) the horizontal target is
+        // unreachable, so measure the drags: two in a row that do not move the
+        // bus mean the boundary is reached, and dragging further only wastes
+        // 1.5 s per attempt (and can shift the Boss pixel a pending tap aimed
+        // at).
+        const bool aligned = bus.match.tap_x >= static_cast<int>(120.0f * s) &&
+                             bus.match.tap_x <= static_cast<int>(1040.0f * s) &&
+                             bus.match.tap_y >= static_cast<int>(440.0f * s) &&
+                             bus.match.tap_y <= static_cast<int>(920.0f * s);
         if (!aligned && !map_camera_edge && map_drag_prev_valid) {
             const int moved_x =
                 std::abs(bus.match.tap_x - map_drag_prev_bus_x);
@@ -5269,7 +5303,11 @@ struct TaskRunner::Impl {
             map_drag_prev_bus_x = bus.match.tap_x;
             map_drag_prev_bus_y = bus.match.tap_y;
             map_drag_prev_valid = true;
-            const int target_x = static_cast<int>(std::lround(80.0 * s));
+            // Drag the bus to `(400*s, 690*s)` = `(200, 345)` at 720p: 200 px
+            // of left cushion so the ScrollRect's ~1.3x drag gain can never
+            // throw it past the left edge (from `x = 540` the swipe lands at
+            // ~98, still inside the aligned box).
+            const int target_x = static_cast<int>(std::lround(400.0 * s));
             const int target_y = static_cast<int>(std::lround(690.0 * s));
             step = swipeStep("MIRROR_MAP_CAMERA", bus.match.tap_x,
                              bus.match.tap_y, target_x, target_y, 500,
@@ -5618,10 +5656,42 @@ struct TaskRunner::Impl {
         // ---- 2: theme pack ------------------------------------------------
         if (handleMirrorThemePack(frame, last_combat_step)) return last_combat_step;
 
-        // ---- 3: map page --------------------------------------------------
+        // ---- 3: E.G.O gift / reward modals (drawn OVER the map) -----------
+        // Upstream `mirror.py` checks the reward-card and E.G.O gift modals
+        // BEFORE map navigation. These popups are drawn over the Mirror Map
+        // and the map legend stays visible behind the dim, so if they were
+        // checked after the map rung the map handler would steal every frame,
+        // lose the bus under the modal, and pan forever (live phone
+        // 21:17:24-21:18:13: an acquired E.G.O gift popup over the map).
+        if (handleMirrorAcquireGift(frame, last_combat_step)) return last_combat_step;
+        if (handleMirrorRewardCard(frame, last_combat_step)) return last_combat_step;
+        // Gift refusal / confirm popups. Strictly Clam: these are small plates
+        // (`refuse_gift_assets` is 94x14 px) that false-matched Event screens
+        // under Normal/Aggressive (the 12:26 live-phone hijack).
+        static const struct {
+            const char* id_id;
+            int settle_ms;
+            const char* message;
+        } gift_rungs[] = {
+            {id::kMirrorGiftGetConfirm, 900, "confirm the acquired E.G.O gift"},
+            {id::kMirrorRefuseGiftConfirm, 900, "confirm refusing the E.G.O gift"},
+            {id::kMirrorRefuseGift, 900, "refuse the E.G.O gift"},
+            {id::kMirrorAcquireGiftSelect, 1200,
+             "confirm the refused E.G.O gift"},
+        };
+        for (const auto& rung : gift_rungs) {
+            const Hit hit = probe(frame, rung.id_id, SearchWindow::Clam);
+            if (!hit.found) continue;
+            if (tapsOf(rung.id_id) >= tapBudgetFor(rung.id_id)) continue;
+            noteTapOf(rung.id_id);
+            return tapStep("MIRROR_GIFT", rung.id_id, hit.match.tap_x,
+                           hit.match.tap_y, rung.settle_ms, rung.message);
+        }
+
+        // ---- 4: map page --------------------------------------------------
         if (handleMirrorMapPage(frame, last_combat_step)) return last_combat_step;
 
-        // ---- 4: combat ----------------------------------------------------
+        // ---- 4b: combat ---------------------------------------------------
         // Upstream `mirror.py` reaches `_fight()` only after the pack page
         // (298) and the map (334) rungs, so the combat probes MUST run after
         // them. `battle/win_rate_card` is a full-frame `crop` that false-matches
@@ -5658,33 +5728,6 @@ struct TaskRunner::Impl {
         // ---- 6: battle entry ----------------------------------------------
         if (handleToBattle(frame, last_combat_step)) {
             return last_combat_step;
-        }
-
-        // ---- 7: E.G.O gift acquisition (`mirror.py:1415-1594`) -------------
-        if (handleMirrorAcquireGift(frame, last_combat_step)) return last_combat_step;
-        // ---- 7b: encounter reward cards (`reward_card.py`) ------------------
-        if (handleMirrorRewardCard(frame, last_combat_step)) return last_combat_step;
-        // Gift refusal / confirm popups. Strictly Clam: these are small plates
-        // (`refuse_gift_assets` is 94x14 px) that false-matched Event screens
-        // under Normal/Aggressive (the 12:26 live-phone hijack).
-        static const struct {
-            const char* id_id;
-            int settle_ms;
-            const char* message;
-        } gift_rungs[] = {
-            {id::kMirrorGiftGetConfirm, 900, "confirm the acquired E.G.O gift"},
-            {id::kMirrorRefuseGiftConfirm, 900, "confirm refusing the E.G.O gift"},
-            {id::kMirrorRefuseGift, 900, "refuse the E.G.O gift"},
-            {id::kMirrorAcquireGiftSelect, 1200,
-             "confirm the refused E.G.O gift"},
-        };
-        for (const auto& rung : gift_rungs) {
-            const Hit hit = probe(frame, rung.id_id, SearchWindow::Clam);
-            if (!hit.found) continue;
-            if (tapsOf(rung.id_id) >= tapBudgetFor(rung.id_id)) continue;
-            noteTapOf(rung.id_id);
-            return tapStep("MIRROR_GIFT", rung.id_id, hit.match.tap_x,
-                           hit.match.tap_y, rung.settle_ms, rung.message);
         }
 
         // ---- 8: events (`event_handling.py` + `mirror.py:1339-1389`) -------
