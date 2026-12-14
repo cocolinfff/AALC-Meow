@@ -118,6 +118,26 @@ constexpr int kEventChanceStart = 15;
 constexpr int kEventDeadWaitBudget = 6;
 /// Reward / reward-card confirm retry delay (upstream `_CLAIM_RETRY_DELAY`).
 constexpr int kClaimRetryDelayMs = 5000;
+/// Upstream `mirror.py:586` taps `claim_rewards_confirm_assets` with
+/// `threshold=0.75` (the manifest's 0.80 missed it on the live phone).
+constexpr float kMirrorRewardConfirmThreshold = 0.75f;
+/// `claim_rewards_assets` taps per reward visit. The button stays visible behind
+/// its own confirmation popup (the dim overlay keeps the template score high),
+/// so an unbounded ladder re-tapped it 20+ times in an endless loop
+/// (live 12-14 00:05:31-51) and never reached the popup's confirm / enkephalin
+/// button. Upstream clicks it once per loop iteration and then works the popup.
+constexpr int kMirrorRewardClaimTapCap = 3;
+/// `battle_finish_confirm_assets` taps per reward visit (bounded safety net: the
+/// result dialog normally closes on the first tap).
+constexpr int kMirrorRewardFinishTapCap = 8;
+/// Unknown frames (no mirror rung matched at all) before `runMirror()` hands the
+/// frame to `backToLobby()`. Two ticks used to be enough - `idle_ticks` also
+/// counted cooldown waits - so every mid-combat cut-in / transition walked the
+/// live run into `backToLobby()` (12-14 23:34:30-33).
+constexpr int kMirrorRecoverUnknownTicks = 20;
+/// After a battle frame, mirror recovery stays off for this long: the run is
+/// still mid-combat/finishing even while the pause icon is hidden.
+constexpr int64_t kMirrorCombatQuietMs = 20000;
 /// Upstream `sleep(1.25)` after tapping a map node.
 constexpr int kMirrorNodeSettleMs = 1250;
 /// How many frames a tapped road may take to reveal `enter_assets` before the
@@ -653,6 +673,21 @@ struct TaskRunner::Impl {
     int mirror_reward_confirm_taps = 0;
     /// `rewards_acquired_assets` taps for the current reward visit (bounded).
     int mirror_reward_acquired_taps = 0;
+    /// `battle_finish_confirm_assets` taps for the current reward visit. The
+    /// battle result dialog is the FIRST upstream reward rung
+    /// (`mirror.py:581`); without it `mirror_failed_confirm_assets` stole the
+    /// victory result checkmark (live 12-14 00:05:29).
+    int mirror_reward_finish_taps = 0;
+    /// `claim_rewards_assets` taps for the current reward visit and when the last
+    /// one landed. Once the claim dialog is open the claim button stays visible
+    /// behind it, so re-tapping it forever never advances the page.
+    int mirror_reward_claim_taps = 0;
+    int64_t mirror_reward_claim_at_ms = 0;
+    /// Consecutive frames `runMirror()` could not recognise at all.
+    int mirror_unknown_ticks = 0;
+    /// Timestamp of the last frame that looked like a battle. Recovery (which
+    /// may open settings / forfeit) is forbidden while the run is this recent.
+    int64_t mirror_combat_ms = 0;
     bool theme_packs_loaded = false;
     /// True while the Mirror Hub / Resume dialog owns the frame. Entry tap
     /// budgets are re-armed once per hub visit, and the recovery ladders must
@@ -1452,27 +1487,68 @@ struct TaskRunner::Impl {
         // last man (a mirror run would otherwise forfeit itself), and MUST stay
         // `SearchWindow::Clam` because `normal_give_up_assets` is a small ~30x32
         // center-screen icon that easily false-matches under Normal/Aggressive.
-        if (!config.fight_to_last_man) {
-            Hit normal_give_up =
-                probe(frame, id::kCombatNormalGiveUp, SearchWindow::Clam);
-            if (normal_give_up.found) {
-                return tapStep(state_name, id::kCombatNormalGiveUp,
-                               normal_give_up.match.tap_x,
-                               normal_give_up.match.tap_y, 900,
-                               "back to lobby (normal give up)");
+        //
+        // A mirror run is special: `back_init_menu.py:102-106` opens
+        // `battle/setting_assets` and then forfeits, which is *wrong* mid-run.
+        // The mirror map's own top-right gear sits at the same coordinates as
+        // `battle/setting_assets` (1232,45 vs 1235,41), so the probe matched the
+        // map page itself; the pause menu then opened and the runner stalled on
+        // COMBAT_KEY_P/ENTER until the user intervened (live 12-14 23:34:33-51).
+        // In a mirror run recovery may only RESUME an accidentally opened
+        // pause/settings overlay - never open it, never give up.
+        if (task == "mirror_dungeon") {
+            // Resume an accidentally opened pause / settings overlay. Both the
+            // pause icon and the resume button are HUD-corner art: strictly Clam.
+            Hit resume = probe(frame, id::kCombatContinue, SearchWindow::Clam);
+            if (resume.found) {
+                return tapStep(state_name, id::kCombatContinue,
+                               resume.match.tap_x, resume.match.tap_y, 900,
+                               "back to lobby: resume the paused battle");
             }
-            Hit give_up = probe(frame, id::kCombatGiveUp, SearchWindow::Clam);
-            if (give_up.found) {
-                return tapStep(state_name, id::kCombatGiveUp,
-                               give_up.match.tap_x, give_up.match.tap_y, 900,
-                               "back to lobby (give up)");
+            // `give_up` only exists inside the pause overlay (upstream
+            // `back_init_menu.py:102-106` opens settings and then taps it). It
+            // is a dismissal signal here, NEVER a tap target: tapping it would
+            // forfeit the whole mirror run.
+            if (probe(frame, id::kCombatGiveUp, SearchWindow::Clam).found ||
+                probe(frame, id::kCombatNormalGiveUp, SearchWindow::Clam).found) {
+                return tapStep(state_name, "blank_corner", kBlankCornerX,
+                               kBlankCornerY, kLobbyStepSettleMs,
+                               "back to lobby: close the battle settings");
             }
-        }
-        Hit battle_setting = probe(frame, id::kCombatSetting, window);
-        if (battle_setting.found) {
-            return tapStep(state_name, id::kCombatSetting,
-                           battle_setting.match.tap_x, battle_setting.match.tap_y,
-                           900, "back to lobby (open the battle settings)");
+            // Still inside a live battle (pause icon only): never tap blind
+            // here - handleCombat() owns the P/Enter / touch ladder.
+            if (battleScreenVisible(frame)) {
+                TaskStep wait = waitStep(
+                    state_name, 1200,
+                    "mirror recovery: battle in progress; waiting");
+                wait.anchor = id::kCombatPause;
+                wait.matched = true;
+                return wait;
+            }
+        } else {
+            if (!config.fight_to_last_man) {
+                Hit normal_give_up =
+                    probe(frame, id::kCombatNormalGiveUp, SearchWindow::Clam);
+                if (normal_give_up.found) {
+                    return tapStep(state_name, id::kCombatNormalGiveUp,
+                                   normal_give_up.match.tap_x,
+                                   normal_give_up.match.tap_y, 900,
+                                   "back to lobby (normal give up)");
+                }
+                Hit give_up = probe(frame, id::kCombatGiveUp, SearchWindow::Clam);
+                if (give_up.found) {
+                    return tapStep(state_name, id::kCombatGiveUp,
+                                   give_up.match.tap_x, give_up.match.tap_y, 900,
+                                   "back to lobby (give up)");
+                }
+            }
+            Hit battle_setting = probe(frame, id::kCombatSetting, SearchWindow::Clam);
+            if (battle_setting.found) {
+                return tapStep(state_name, id::kCombatSetting,
+                               battle_setting.match.tap_x,
+                               battle_setting.match.tap_y, 900,
+                               "back to lobby (open the battle settings)");
+            }
         }
 
         // -- 9: last resort: alternate a blank-corner tap and Esc, so both
@@ -3315,15 +3391,35 @@ struct TaskRunner::Impl {
 
     // ---- mirror dungeon -------------------------------------------------
 
+    /// Drops every per-visit reward latch. `clear_latch` is false on a frame
+    /// that merely has no reward furniture yet: a short transition between the
+    /// settlement page and its popup must not forget that the end-of-run flow
+    /// was already entered (that latch is what lets a confirm-only popup
+    /// complete). The shop short-circuit does clear it: Shop Enhance draws
+    /// reward-shaped checkmarks.
+    void resetMirrorRewardVisit(bool clear_latch) {
+        mirror_reward_stage = 0;
+        mirror_reward_confirm_taps = 0;
+        mirror_reward_acquired_taps = 0;
+        mirror_reward_finish_taps = 0;
+        mirror_reward_claim_taps = 0;
+        mirror_reward_claim_at_ms = 0;
+        if (clear_latch) reward_clear_latched = false;
+    }
+
     /// Reward claiming rung of `Mirror.run()` (upstream `mirror.py:560-710`).
+    ///
+    /// 1:1 upstream ladder, in order:
+    ///   battle_finish_confirm -> rewards_acquired -> claim_rewards_confirm
+    ///   (0.75 threshold, 5 s retry, <= 3 taps) -> failed-run confirm / forfeit
+    ///   -> weekly-bonus deselection -> claim_rewards (bounded: tapping it again
+    ///   while its dialog is open is what spun the live run forever) ->
+    ///   use_enkephalin.
     ///
     /// `battle_statistics_assets` / `complete_mirror_100%_assets` are page
     /// *presence* predicates only, and `clear_assets` is a static "CLEAR" badge
-    /// upstream never taps (`mirror.py:573-580`). The real flow is:
-    ///
-    ///   weekly-bonus deselection -> claim_rewards -> claim_rewards_confirm
-    ///   (5 s retry, <= 3 taps) -> rewards_acquired -> [use_enkephalin]; the run
-    ///   is counted only once the reward page has left the screen.
+    /// upstream never taps (`mirror.py:573-580`). The run is counted only once
+    /// the reward page has left the screen.
     bool handleMirrorRewards(const FrameView& frame, TaskStep& step) {
         const int fh = frame.height > 0 ? frame.height : 720;
         const float s = static_cast<float>(fh) / 1440.0f;
@@ -3334,11 +3430,12 @@ struct TaskRunner::Impl {
         // `power_up_assets` / `sort_button_assets`; keep this short-circuit
         // strictly to fixed-ROI Clam anchors (never full-frame keyword crops,
         // which can false-match gained E.G.O gift icons on the reward screen).
-        if (probe(frame, id::kMirrorShopPowerUp, SearchWindow::Clam).found ||
+        // A latched shop visit is never interrupted by the reward ladder either:
+        // the shop FSM owns its own dialogs.
+        if (shop_controller.visitActive() ||
+            probe(frame, id::kMirrorShopPowerUp, SearchWindow::Clam).found ||
             probe(frame, id::kMirrorShopSort, SearchWindow::Clam).found) {
-            mirror_reward_stage = 0;
-            mirror_reward_confirm_taps = 0;
-            reward_clear_latched = false;
+            resetMirrorRewardVisit(/*clear_latch=*/true);
             return false;
         }
 
@@ -3352,10 +3449,16 @@ struct TaskRunner::Impl {
 
         Hit clear = probe(frame, id::kMirrorRewardClear, SearchWindow::Clam);
         Hit claim = probe(frame, id::kMirrorRewardClaim, SearchWindow::Clam);
-        Hit confirm =
-            probe(frame, id::kMirrorRewardClaimConfirm, SearchWindow::Clam);
+        // Upstream `mirror.py:586` uses the 0.75 bar for this one: the popup's
+        // checkmark is partly transparent, and the manifest's 0.80 never matched
+        // it on the live phone (12-14 00:05:31-51: 20+ claim taps, no confirm).
+        Hit confirm = probe(frame, id::kMirrorRewardClaimConfirm,
+                            SearchWindow::Clam, kMirrorRewardConfirmThreshold);
         Hit acquired =
             probe(frame, id::kMirrorRewardAcquired, SearchWindow::Clam);
+        // The battle result dialog (`mirror.py:581`). It shares the checkmark
+        // glyph with `mirror_failed_confirm_assets`, so it MUST be probed first.
+        Hit battle_finish = probe(frame, id::kCombatFinishConfirm, SearchWindow::Clam);
         Hit use_enk =
             probe(frame, id::kMirrorRewardUseEnkephalin, SearchWindow::Clam);
         Hit forfeit = probe(frame, id::kMirrorRewardForfeit, SearchWindow::Clam);
@@ -3399,8 +3502,7 @@ struct TaskRunner::Impl {
              (acquired.found || confirm.found || claim.found || use_enk.found));
 
         if (!reward_active) {
-            mirror_reward_stage = 0;
-            mirror_reward_confirm_taps = 0;
+            resetMirrorRewardVisit(/*clear_latch=*/false);
             // Claimed and the reward page is gone: count the run exactly once,
             // then either finish the task or restart the per-run latches for
             // the next mirror run.
@@ -3429,6 +3531,32 @@ struct TaskRunner::Impl {
         // "failed" run (unless floor-3 exit is the intentional stop).
         const bool failed_run =
             !complete_visible && !clear.found && !config.floor_3_exit;
+        // The same checkmark is drawn on a victory and on a defeat: only the
+        // settlement backdrop tells them apart. A `clear` / 100% page is never
+        // a defeat dialog.
+        const bool defeat_context = !complete_visible && !clear.found;
+
+        // (0) Battle result dialog (`mirror.py:581`). It is the FIRST upstream
+        //     rung, ahead of `rewards_acquired` / `claim_rewards_confirm` /
+        //     the failed-run confirm. Checking `mirror_failed_confirm_assets`
+        //     first let it steal the victory result checkmark (live 12-14
+        //     00:05:29) and left the result dialog half-open over the reward
+        //     page, where `claim_rewards_assets` was tapped underneath it in an
+        //     endless loop.
+        if (battle_finish.found) {
+            if (mirror_reward_finish_taps < kMirrorRewardFinishTapCap) {
+                ++mirror_reward_finish_taps;
+                step = tapStep("MIRROR_REWARD", id::kCombatFinishConfirm,
+                               battle_finish.match.tap_x,
+                               battle_finish.match.tap_y, 700,
+                               "confirm the battle result");
+                return true;
+            }
+            step = waitStep("MIRROR_REWARD", 500,
+                            "battle result confirm is not responding; waiting");
+            step.anchor = id::kCombatFinishConfirm;
+            return true;
+        }
 
         // (1) The "rewards acquired" acknowledgement. It is the moment the run
         //     is claimed; the page then closes on its own (`clear_assets` is a
@@ -3450,20 +3578,13 @@ struct TaskRunner::Impl {
             return true;
         }
 
-        // (2) A failed run's own dialog / forfeit. Both outrank the normal
-        //     claim so a failed run never taps the reward list first.
-        if (failed_confirm.found) {
+        // (2) A failed run's own dialog. Upstream only taps it inside the
+        //     failed-run branch (`mirror.py:284-288`): never on a 100% clear.
+        if (failed_confirm.found && defeat_context) {
             mirror_reward_stage = 0;
             step = tapStep("MIRROR_REWARD", id::kMirrorFailedConfirm,
                            failed_confirm.match.tap_x, failed_confirm.match.tap_y,
                            700, "confirm the failed mirror run");
-            return true;
-        }
-        if (forfeit.found && failed_run) {
-            mirror_reward_stage = 0;
-            step = tapStep("MIRROR_REWARD", id::kMirrorRewardForfeit,
-                           forfeit.match.tap_x, forfeit.match.tap_y, 900,
-                           "forfeit the failed mirror run");
             return true;
         }
 
@@ -3471,10 +3592,11 @@ struct TaskRunner::Impl {
         //     most 3 taps per reward visit so it can never oscillate forever.
         if (confirm.found) {
             if (mirror_reward_confirm_taps >= 3) {
+                // Not a matched wait: a confirm that never answers must let the
+                // stall watchdog take over instead of spinning here forever.
                 step = waitStep("MIRROR_REWARD", 1000,
                                 "mirror reward confirm is not responding; waiting");
                 step.anchor = id::kMirrorRewardClaimConfirm;
-                step.matched = true;
                 return true;
             }
             if (mirror_reward_stage != 3) {
@@ -3526,6 +3648,18 @@ struct TaskRunner::Impl {
             }
         }
 
+        // `claim_rewards_assets` stays visible behind its own dialog (the dim
+        // overlay keeps the template score high), so it may only be tapped on a
+        // budget: first time, then at most one retry per 5 s, never more than
+        // kMirrorRewardClaimTapCap per visit. When the budget is spent the
+        // ladder falls through to the dialog's own buttons below instead of
+        // re-tapping the same button forever (live 12-14 00:05:31-51).
+        const bool claim_tap_due =
+            claim.found &&
+            mirror_reward_claim_taps < kMirrorRewardClaimTapCap &&
+            (mirror_reward_claim_taps == 0 ||
+             now - mirror_reward_claim_at_ms >= kClaimRetryDelayMs);
+
         // (5) `save_rewards` + hard: keep the rewards by paying enkephalin.
         if (!failed_run && config.save_rewards && hard_reward_eligible) {
             if (use_enk.found) {
@@ -3537,7 +3671,9 @@ struct TaskRunner::Impl {
                                "keep the rewards: pay enkephalin at the reward B");
                 return true;
             }
-            if (claim.found) {
+            if (claim_tap_due) {
+                ++mirror_reward_claim_taps;
+                mirror_reward_claim_at_ms = now;
                 mirror_reward_stage = 1;
                 step = tapStep("MIRROR_REWARD", id::kMirrorRewardClaim,
                                claim.match.tap_x, claim.match.tap_y, 900,
@@ -3546,8 +3682,10 @@ struct TaskRunner::Impl {
             }
         }
 
-        // (6) Claim the reward list (once per run).
-        if (claim.found) {
+        // (6) Claim the reward list (bounded per claim dialog, see above).
+        if (claim_tap_due) {
+            ++mirror_reward_claim_taps;
+            mirror_reward_claim_at_ms = now;
             mirror_reward_stage = 1;
             step = tapStep("MIRROR_REWARD", id::kMirrorRewardClaim,
                            claim.match.tap_x, claim.match.tap_y, 900,
@@ -3555,12 +3693,25 @@ struct TaskRunner::Impl {
             return true;
         }
 
-        // (7) Plain use-enkephalin (a run that is not saving rewards).
+        // (7) Plain use-enkephalin (a run that is not saving rewards) — and the
+        //     right-hand button of the claim dialog opened in (6).
         if (use_enk.found) {
             mirror_reward_stage = 0;
             step = tapStep("MIRROR_REWARD", id::kMirrorRewardUseEnkephalin,
                            use_enk.match.tap_x, use_enk.match.tap_y, 900,
                            "use enkephalin to continue the mirror run");
+            return true;
+        }
+
+        // (7b) `claim_forfeit_assets` is the left-hand button of that same
+        //      dialog: upstream taps it right after the claim tap on a failed
+        //      run (`mirror.py:601-606`). Never before the claim that opens it.
+        if (forfeit.found && failed_run &&
+            (mirror_reward_claim_taps > 0 || !claim.found)) {
+            mirror_reward_stage = 0;
+            step = tapStep("MIRROR_REWARD", id::kMirrorRewardForfeit,
+                           forfeit.match.tap_x, forfeit.match.tap_y, 900,
+                           "forfeit the failed mirror run");
             return true;
         }
 
@@ -3579,6 +3730,16 @@ struct TaskRunner::Impl {
                             "waiting for the reward page to close");
             step.anchor = id::kMirrorRewardClear;
             step.matched = true;
+            return true;
+        }
+
+        // The reward page owns this frame (furniture / latched visit) but
+        // nothing actionable matched yet: hold it so the map / combat rungs
+        // can never act underneath a settlement popup. Not a matched wait, so
+        // a page that truly stops advancing falls through to the stall ladder.
+        if (reward_active) {
+            step = waitStep("MIRROR_REWARD", 400,
+                            "mirror reward page settling");
             return true;
         }
         return false;
@@ -3613,10 +3774,17 @@ struct TaskRunner::Impl {
     /// paints a red CLEAR stamp on every cleared floor, so
     /// `floor = red_regions + 1`. The probe is bounded:
     ///
+    ///   * it is only reached from `handleMirrorMapPage()` after
+    ///     `legend_assets` matched Clam, so combat / transition frames can never
+    ///     open the map settings;
+    ///   * the settings button is probed Clam too: the top-right corner also
+    ///     holds `battle/setting_assets`, and a widened window tapped the wrong
+    ///     gear during a battle transition;
     ///   * when `to_window_assets` is open the panel is *already* open, so the
     ///     band is measured on this frame and the panel closed with a blank tap;
-    ///   * on the map page (`legend_assets`) the panel is opened once through
-    ///     `road_in_mir/setting_assets` (3 misses -> unknown floor, never a stall).
+    ///   * upstream ALWAYS clicks a blank point after the attempt; every exit
+    ///     path here ends with that blank tap, so a half-opened panel is never
+    ///     left covering the map (the live-phone stall).
     ///
     /// A panel that opens but yields no measurable stamp is marked
     /// `floor_detect_failed` for this floor; `resetMirrorRunState()` clears it.
@@ -3629,9 +3797,10 @@ struct TaskRunner::Impl {
         // was tapped, never from the page's ambient button.
         if (floor_detect_step == 0) {
             if (setting_anchor == nullptr) return false;
-            Hit setting = findWide(frame, setting_anchor);
+            Hit setting = probe(frame, setting_anchor, SearchWindow::Clam);
             if (setting.found) {
                 floor_detect_step = 1;
+                mirror_floor_setting_misses = 0;
                 step = tapStep("MIRROR_FLOOR", id::kMirrorExitSetting,
                                setting.match.tap_x, setting.match.tap_y, 1000,
                                "open the floor settings panel");
@@ -3647,7 +3816,7 @@ struct TaskRunner::Impl {
         }
 
         // Step 1: wait for the panel (`to_window_assets` renders once it is).
-        if (!findWide(frame, id::kMirrorToWindow, 0.75f).found) {
+        if (!probe(frame, id::kMirrorToWindow, SearchWindow::Clam, 0.75f).found) {
             if (++mirror_floor_setting_misses < 3) {
                 step = waitStep("MIRROR_FLOOR", 800,
                                 "waiting for the floor settings panel");
@@ -3656,7 +3825,12 @@ struct TaskRunner::Impl {
             mirror_floor_setting_misses = 0;
             floor_detect_step = 0;
             floor_detect_failed = true;
-            return false;
+            // The tap may have opened a panel that does not match `to_window`:
+            // close it before the map rung starts tapping underneath it.
+            step = tapStep("MIRROR_FLOOR", "blank_corner", kBlankCornerX,
+                           kBlankCornerY, 1000,
+                           "floor settings unreadable; closing the panel");
+            return true;
         }
 
         // Step 2: the panel is open: measure, close it, and give up on this
@@ -3668,13 +3842,15 @@ struct TaskRunner::Impl {
         if (measured > 0) {
             mirror_floor = measured;
             applyFloorTransition();
-            step = tapStep("MIRROR_FLOOR", "blank_corner", 12, 12, 1000,
+            step = tapStep("MIRROR_FLOOR", "blank_corner", kBlankCornerX,
+                           kBlankCornerY, 1000,
                            "floor " + std::to_string(mirror_floor) +
                                " detected; closing the settings panel");
             return true;
         }
         floor_detect_failed = true;
-        step = tapStep("MIRROR_FLOOR", "blank_corner", 12, 12, 1000,
+        step = tapStep("MIRROR_FLOOR", "blank_corner", kBlankCornerX,
+                       kBlankCornerY, 1000,
                        "floor unknown; closing the settings panel");
         return true;
     }
@@ -5067,9 +5243,9 @@ struct TaskRunner::Impl {
         }
         if (!map_page_active) {
             // Entering the map page means a new mirror run started: the hub /
-            // Resume entry surface is behind us.
+            // Resume entry surface is behind us and any reward visit is over.
             mirror_entry_active = false;
-            reward_clear_latched = false;
+            resetMirrorRewardVisit(/*clear_latch=*/true);
             tap_counts.clear();
             if (completed != mirror_setup_completed) {
                 // A previous run finished: the next run uses the next team
@@ -5642,6 +5818,9 @@ struct TaskRunner::Impl {
 
     TaskStep runMirror(const FrameView& frame) {
         // ---- 0: battle bookkeeping (consumed before any screen rung) ------
+        // The previous frame was recognised (a tap / a matched wait): the
+        // unknown-screen streak is broken, no matter how long it had grown.
+        if (idle_ticks == 0) mirror_unknown_ticks = 0;
         // Consume the previous battle's result first: the next battle then
         // starts on a clean latch instead of inheriting run N's P/Enter stage.
         if (combat_finished) {
@@ -5652,6 +5831,7 @@ struct TaskRunner::Impl {
         // A battle STARTS when the screen transitions not visible -> visible:
         // the P/Enter sequencing and the touch fallback stage restart.
         const bool battle_visible = battleScreenVisible(frame);
+        if (battle_visible) mirror_combat_ms = nowMs();
         if (battle_visible && !battle_visible_latched) {
             key_stage = 0;
             combat_touch_stage = 0;
@@ -5810,11 +5990,25 @@ struct TaskRunner::Impl {
 
         // ---- 11: mid-scene recovery ---------------------------------------
         // Nothing of the ten mirror rungs matched: we were started somewhere
-        // else (mail, sinners, luxcavation, story, title screen). After two idle
-        // frames walk back to the lobby with upstream `back_init_menu()` so the
-        // mirror entry above can find `home/mirror_dungeons_assets` again.
-        if (idle_ticks >= 2) {
-            return backToLobby(frame, "MIRROR_RECOVER_LOBBY");
+        // else (mail, sinners, luxcavation, story, title screen). Recovery is a
+        // LAST resort, not a reaction to two transition frames: `idle_ticks`
+        // also counted tap cooldowns, so a mid-combat cut-in walked the live run
+        // into `backToLobby()` after ~1.5 s (12-14 23:34:30-33). A sustained
+        // unknown streak (>= kMirrorRecoverUnknownTicks frames, i.e. ~10 s at
+        // the 500 ms cadence) is required, and never while a battle was seen
+        // this recently - the run is still fighting even with the pause icon
+        // hidden (cut-ins, damage / victory animations).
+        const int64_t now = nowMs();
+        const bool combat_recent =
+            mirror_combat_ms > 0 && now - mirror_combat_ms < kMirrorCombatQuietMs;
+        if (!combat_recent) {
+            if (++mirror_unknown_ticks >= kMirrorRecoverUnknownTicks) {
+                mirror_unknown_ticks = 0;
+                return backToLobby(frame, "MIRROR_RECOVER_LOBBY");
+            }
+        } else if (mirror_unknown_ticks > 0) {
+            // A battle frame in the streak restarts the unknown count.
+            mirror_unknown_ticks = 0;
         }
         return waitStep("MIRROR_WAIT", 500, "mirror dungeon: waiting for a known screen");
     }
@@ -5979,6 +6173,15 @@ struct TaskRunner::Impl {
         team_select_step = 0;
         team_scroll_pages_done = 0;
         reward_clear_latched = false;
+        reward_claimed_latched = false;
+        mirror_reward_stage = 0;
+        mirror_reward_confirm_taps = 0;
+        mirror_reward_acquired_taps = 0;
+        mirror_reward_finish_taps = 0;
+        mirror_reward_claim_taps = 0;
+        mirror_reward_claim_at_ms = 0;
+        mirror_unknown_ticks = 0;
+        mirror_combat_ms = 0;
         mail_claim_tapped = false;
         mail_idle_ticks = 0;
         window_tab_confirmed = false;
@@ -6100,6 +6303,9 @@ struct TaskRunner::Impl {
         reward_clear_latched = false;
         mirror_reward_confirm_taps = 0;
         mirror_reward_acquired_taps = 0;
+        mirror_reward_finish_taps = 0;
+        mirror_reward_claim_taps = 0;
+        mirror_reward_claim_at_ms = 0;
         mirror_floor = 0;
         floor_detect_failed = false;
         pack_page_active = false;

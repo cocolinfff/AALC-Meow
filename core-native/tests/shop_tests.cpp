@@ -2499,6 +2499,288 @@ void testStageOrdering() {
     CHECK_STR(action.anchor, kBuyMust);
 }
 
+// ---------------------------------------------------------------------------
+// 弃置饰品体系 (discard_gift_archetypes): end-to-end config + sell + fuse
+// ---------------------------------------------------------------------------
+
+/// Kotlin `ConfigRepository.encodeTeam` writes `discard_gift_archetypes` as a
+/// JSON array of Chinese archetype names (`["流血", ...]`). Both raw UTF-8 and
+/// `\uXXXX`-escaped spellings must decode to the same 0..9 indices; the legacy
+/// int-array form keeps working.
+void testTaskConfigParsesDiscardGiftArchetypes() {
+    using aalc::TaskConfig;
+
+    const std::string raw_utf8 =
+        "{\"teams_active_queue\":[{\"enabled\":true,\"archetype\":0,"
+        "\"discard_gift_archetypes\":[\"流血\",\"震颤\",\"pierce\"]}]}";
+    std::string error;
+    TaskConfig raw_cfg = TaskConfig::fromJson(raw_utf8, &error);
+    CHECK(error.empty());
+    CHECK_EQ(raw_cfg.mirror_teams.size(), std::size_t{1});
+    if (!raw_cfg.mirror_teams.empty()) {
+        CHECK_EQ(raw_cfg.mirror_teams[0].archetype, 0);
+        CHECK(raw_cfg.mirror_teams[0].discard_gift_archetypes ==
+              (std::vector<int>{1, 2, 8}));
+    }
+
+    // 流血 = bleed (1), 打击 = blunt (9).
+    const std::string escaped =
+        "{\"teams_active_queue\":[{\"enabled\":true,\"archetype\":0,"
+        "\"discard_gift_archetypes\":[\"\\u6d41\\u8840\","
+        "\"\\u6253\\u51fb\"]}]}";
+    TaskConfig escaped_cfg = TaskConfig::fromJson(escaped, &error);
+    CHECK(error.empty());
+    CHECK_EQ(escaped_cfg.mirror_teams.size(), std::size_t{1});
+    if (!escaped_cfg.mirror_teams.empty()) {
+        CHECK(escaped_cfg.mirror_teams[0].discard_gift_archetypes ==
+              (std::vector<int>{1, 9}));
+    }
+
+    const std::string legacy =
+        "{\"teams_active_queue\":[{\"enabled\":true,\"archetype\":0,"
+        "\"discard_gift_archetypes\":[3,8]}]}";
+    TaskConfig legacy_cfg = TaskConfig::fromJson(legacy, &error);
+    CHECK(error.empty());
+    CHECK_EQ(legacy_cfg.mirror_teams.size(), std::size_t{1});
+    if (!legacy_cfg.mirror_teams.empty()) {
+        CHECK(legacy_cfg.mirror_teams[0].discard_gift_archetypes ==
+              (std::vector<int>{3, 8}));
+    }
+
+    // Default (chips untouched) is empty, matching upstream's all-false
+    // `system_*` defaults.
+    const std::string defaults =
+        "{\"teams_active_queue\":[{\"enabled\":true,\"archetype\":0}]}";
+    TaskConfig default_cfg = TaskConfig::fromJson(defaults, &error);
+    CHECK(error.empty());
+    if (!default_cfg.mirror_teams.empty()) {
+        CHECK(default_cfg.mirror_teams[0].discard_gift_archetypes.empty());
+    }
+}
+
+/// Live 12-14 23:39-23:46: generic dialog checkmarks / the full-frame
+/// `keyword_<archetype>` crop / the 16x9 sort button matched battle and
+/// loading art and started bogus shop visits (`MIRROR_SHOP_BUY` tapping
+/// `shop_burn` between `MIRROR_WAIT` frames, then `MIRROR_SHOP_FUSE` waiting
+/// for a fusion tab that was never on screen). A non-latched controller must
+/// not activate from a dialog anchor alone.
+void testShopNotActivatedByDialogAnchorsAlone() {
+    const char* const dialog_only[] = {
+        "mirror/shop/refresh_keyword_confirm_assets",
+        "mirror/shop/keyword/keyword_burn",
+        "mirror/shop/sort_button_assets",
+        "mirror/shop/enhance_and_fuse_and_sell_confirm_assets",
+        "mirror/shop/fuse_gift_confirm_assets",
+        "mirror/shop/power_up_confirm_assets",
+        "mirror/shop/skill_replacement_confirm_assets",
+        "mirror/shop/leave_shop_confirm_assets",
+    };
+    for (const char* anchor : dialog_only) {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        controller.loadRules(buildAssetsDir());
+        ScriptedAnchors script;
+
+        MirrorTeamConfig team;
+        team.archetype = 0;
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_buy = true;
+        team.shop_fuse = true;
+        team.shop_strategy = 1;
+        team.shop_enhance = false;
+
+        script.setScreen({{anchor, {800, 400, 0.95f}}});
+        // The shelf badge a false `MIRROR_SHOP_BUY` used to tap.
+        script.setMulti({{kShopBurn, {{888, 427, 0.95f}}}});
+
+        const ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK(!action.handled);
+        CHECK(!controller.visitActive());
+    }
+}
+
+/// Upstream `fuse_useless_gifts` matches `enhance_gifts/<system>` at its
+/// default 0.80 threshold. Genuine discardable gifts score 0.81-0.84; they must
+/// be picked, while own-archetype tiles stay protected by comparing the
+/// own-template score on the same tile.
+void testFusePicksBorderlineDiscardScores() {
+    constexpr const char* kBurnGift = "mirror/shop/enhance_gifts/burn";
+    constexpr const char* kBleedOwn = "mirror/shop/enhance_gifts/bleed";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(1, {0});  // bleed team, discard burn
+
+    enterFusionPanel(controller, team, engine, script);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseNinety, {454, 466, 0.97f}},
+                      {kFuseEgoGift, {637, 106, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti(
+        {{kBurnGift,
+          {{900, 300, 0.81f},    // genuine discardable, borderline
+           {1000, 300, 0.83f},   // genuine discardable
+           {1100, 300, 0.84f},   // cross-match on a real own-bleed tile
+           {1200, 300, 0.79f}}}, // below upstream's 0.80 -> rejected
+         {kBleedOwn,
+          {{900, 300, 0.76f},    // spurious own-template hit, discard wins
+           {1000, 300, 0.80f},   // spurious own-template hit, discard wins
+           {1100, 300, 0.96f},   // genuine own-archetype gift -> protected
+           {1200, 300, 0.95f}}}});
+
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kBurnGift);
+    CHECK_STR(action.action, "tap");
+    CHECK_EQ(action.x, 900);
+    CHECK_EQ(action.y, 300);
+
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kBurnGift);
+    CHECK_STR(action.action, "tap");
+    CHECK_EQ(action.x, 1000);
+
+    // Only two genuine picks: the own-bleed tile and the 0.79 tile are never
+    // tapped, and the visible 90 % plate lets the cycle press Fuse.
+    int protected_taps = 0;
+    int reject_taps = 0;
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kFuseEgoGift);
+    CHECK_STR(action.action, "tap");
+    for (int tick = 0; tick < 24 && protected_taps == 0 && reject_taps == 0;
+         ++tick) {
+        const ShopAction next =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        if (next.action == "tap" && next.anchor == kBurnGift &&
+            next.x == 1100) {
+            ++protected_taps;
+        }
+        if (next.action == "tap" && next.anchor == kBurnGift &&
+            next.x == 1200) {
+            ++reject_taps;
+        }
+        if (next.state == "MIRROR_SHOP_LEAVE") break;
+    }
+    CHECK_EQ(protected_taps, 0);
+    CHECK_EQ(reject_taps, 0);
+}
+
+/// Upstream `sell_gifts` sells `shop_sell_list` gifts via
+/// `enhance_gifts/<system>` (0.80) before `must_be_abandoned`. The sell FSM
+/// previously ignored `discard_gift_archetypes` entirely.
+void testSellSellsDiscardArchetypeGifts() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+
+    constexpr const char* kPierce = "mirror/shop/enhance_gifts/pierce";
+    constexpr const char* kBurnOwn = "mirror/shop/enhance_gifts/burn";
+
+    MirrorTeamConfig team;
+    team.archetype = 0;  // burn
+    team.discard_gift_archetypes = {8};  // pierce
+    team.shop_heal = false;
+    team.shop_sell = true;
+    team.shop_strategy = 0;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/sell_gift_assets", {366, 391, 0.95f}}});
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, "mirror/shop/sell_gift_assets");
+
+    // Sell panel: a borderline 0.82 pierce gift next to a real burn gift that
+    // the pierce template cross-matches at 0.90 (with a 0.97 own score).
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+    script.setMulti({{kPierce, {{400, 300, 0.82f}, {500, 300, 0.90f}}},
+                     {kBurnOwn, {{400, 300, 0.78f}, {500, 300, 0.97f}}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kPierce);
+    CHECK_STR(action.action, "tap");
+    CHECK_EQ(action.x, 400);
+    CHECK_EQ(action.y, 300);
+
+    // Confirm the sale.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPostFuseConfirm, {740, 584, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kPostFuseConfirm);
+
+    // The sold gift is not re-tapped, and the own burn tile at x=500 is
+    // protected; with nothing else to sell the return button is tapped.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti({{kPierce, {{400, 300, 0.82f}, {500, 300, 0.90f}}},
+                     {kBurnOwn, {{400, 300, 0.78f}, {500, 300, 0.97f}}}});
+    int own_taps = 0;
+    for (int tick = 0; tick < 8; ++tick) {
+        action = controller.step(flatFrame(), team, 1, engine, &script,
+                                 nullptr);
+        if (action.action == "tap" && action.x == 500) ++own_taps;
+        if (action.anchor == kReturn) break;
+    }
+    CHECK_EQ(own_taps, 0);
+    CHECK_STR(action.anchor, kReturn);
+}
+
+/// Upstream skips `white_gossypium` while bleed gifts are on the sell list.
+void testSellSkipsWhiteGossypiumForBleedDiscards() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 0;
+    team.discard_gift_archetypes = {1};  // bleed
+    team.shop_heal = false;
+    team.shop_sell = true;
+    team.shop_strategy = 0;
+    team.shop_buy = false;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/sell_gift_assets", {366, 391, 0.95f}}});
+    (void)controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+
+    const std::string gossypium =
+        "mirror/shop/must_be_abandoned/leave2_white_gossypium";
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {gossypium, {400, 300, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti({});
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kReturn);  // skipped while bleed is discarded
+
+    // Control: a team not discarding bleed still sells it.
+    AnchorEngine control_engine;
+    MirrorShopController control;
+    control.loadRules(buildAssetsDir());
+    MirrorTeamConfig other = team;
+    other.discard_gift_archetypes = {8};  // pierce, not bleed
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {"mirror/shop/sell_gift_assets", {366, 391, 0.95f}}});
+    (void)control.step(flatFrame(), other, 1, control_engine, &script,
+                       nullptr);
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {gossypium, {400, 300, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    action = control.step(flatFrame(), other, 1, control_engine, &script,
+                          nullptr);
+    CHECK_STR(action.anchor, gossypium);
+}
+
 }  // namespace
 
 int main() {
@@ -2543,6 +2825,11 @@ int main() {
     testLeaveNeverTapsConfirmBeforeLeaveButton();
     testLeaveBoundedExit();
     testStageOrdering();
+    testTaskConfigParsesDiscardGiftArchetypes();
+    testShopNotActivatedByDialogAnchorsAlone();
+    testFusePicksBorderlineDiscardScores();
+    testSellSellsDiscardArchetypeGifts();
+    testSellSkipsWhiteGossypiumForBleedDiscards();
 
     std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

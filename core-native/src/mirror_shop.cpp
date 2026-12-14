@@ -78,18 +78,37 @@ constexpr const char* kIdPurchased0 = "mirror/shop/ID_skill_replace_0_purchased_
 constexpr const char* kIdPurchased1 = "mirror/shop/ID_skill_replace_1_purchased_assets";
 constexpr const char* kIdPurchased2 = "mirror/shop/ID_skill_replace_2_purchased_assets";
 
-/// Any anchor that proves a shop sub-panel is open (`in_shop.py`'s stages).
-constexpr const char* kShopPanelAnchors[] = {
+/// Anchors that may *start* a shop visit (`in_shop.py`'s shelf and panels).
+///
+/// Deliberately excludes the generic checkmarks (`enhance_and_fuse_and_sell_confirm_assets`,
+/// `fuse_gift_confirm_assets`, `power_up_confirm_assets`,
+/// `skill_replacement_confirm_assets`, `leave_shop_confirm_assets` — all
+/// 16-30 px) and the full-frame `keyword_<archetype>` / `sort_button` crops.
+/// Those kept matching battle and loading art, which latched a bogus shop visit
+/// mid-combat (live 12-14 23:39-23:46: `MIRROR_SHOP_BUY` tapped
+/// `enhance_gifts/shop_burn` at [888,427] and [440,78] between two
+/// `MIRROR_WAIT` frames, then `MIRROR_SHOP_FUSE` waited for a fusion tab that
+/// was never on screen). They remain in `dialogVisible()` so an *already open*
+/// visit is not reset while a modal covers the shelf.
+constexpr const char* kShopEntryAnchors[] = {
+    kShopCoins,
+    kHealEntry,
+    kHealAll,
     kHealReturn,
-    kSellConfirm,
-    kPowerUp,
-    kPowerUpConfirm,
-    kFuseEgoGift,
-    kFuseGiftConfirm,
-    kSkillConfirm,
-    kSkillReturn,
-    kLeaveConfirm,
+    kSellGift,
+    kFuseGift,
+    kEnhanceEntry,
     kPurchase,
+    kRefresh,
+    kRefreshKeyword,
+    kSkillEntry,
+    kSkillCoins,
+    kSkillReturn,
+    kSuperShop,
+    kPowerUp,
+    kFuseToSelectKeyword,
+    kFuseEgoGift,
+    kFuseNinety,
 };
 
 constexpr const char* kStateSkill = "MIRROR_SHOP_SKILL_REPLACE";
@@ -223,6 +242,18 @@ struct Mark {
     int taps = 0;
 };
 
+/// A tile that must not be offered to generic fusion / selling.
+struct ProtectedTile {
+    int x = 0;
+    int y = 0;
+    /// Template correlation (0 = unknown). The own-archetype probe keeps its
+    /// score so a discardable icon that explains the tile *better* still wins.
+    float score = 0.0f;
+    /// `rules.fusion_result` cards (and other unconditional guards) are
+    /// protected regardless of any per-tile score.
+    bool always = false;
+};
+
 bool nearMark(const std::vector<Mark>& marks, const std::string& id, int x, int y,
               int distance = 24) {
     for (const Mark& mark : marks) {
@@ -269,6 +300,32 @@ void noteMark(std::vector<Mark>& marks, const std::string& id, int x, int y,
         }
     }
     marks.push_back(Mark{id, x, y, 1});
+}
+
+/// True when one of `tiles` protects `(x, y)` from a candidate match scoring
+/// `score` (0 = unknown).
+///
+/// The own-archetype probe runs at 0.74, where the 20x21 grayscale gift icons
+/// cross-match broadly; a bare position check therefore blanketed the whole
+/// gift list and no discardable archetype gift was ever recognised (live
+/// 5-floor run: `enhance_gifts/<discard>` never appeared, only
+/// `must_be_abandoned`). Compare scores instead: a tile is protected only when
+/// the own-archetype (or formula) template explains it at least as well as the
+/// discardable candidate. A real own-archetype gift scores ~0.95-0.99 on its
+/// own icon, while a genuine discardable gift at 0.80-0.84 beats the ~0.74-0.80
+/// spurious own-template hit on its tile.
+bool protectedByTile(const std::vector<ProtectedTile>& tiles, int x, int y,
+                     float score, int radius) {
+    for (const ProtectedTile& tile : tiles) {
+        if (std::abs(tile.x - x) > radius || std::abs(tile.y - y) > radius) {
+            continue;
+        }
+        if (tile.always) return true;
+        // Unknown scores keep the conservative (protected) behaviour.
+        if (tile.score <= 0.0f || score <= 0.0f) return true;
+        if (tile.score >= score) return true;
+    }
+    return false;
 }
 
 int tapX(const AnchorMatch& m) noexcept {
@@ -713,8 +770,8 @@ struct MirrorShopController::Impl {
     /// matched* a discardable 20x21 archetype icon (the live `pierce`/`blunt`
     /// hits that were really Burn gifts) is rejected when the own-archetype icon
     /// matches the same tile.
-    std::vector<Mark> protectedFusionTiles(int archetype) {
-        std::vector<Mark> out;
+    std::vector<ProtectedTile> protectedFusionTiles(int archetype) {
+        std::vector<ProtectedTile> out;
         // Own-archetype gifts are never generic-fusion fodder: upstream
         // `Shop.__init__` keeps `self.system` out of `shop_sell_list` in every
         // strategy, and the live cross-match would otherwise burn Burn gifts as
@@ -723,23 +780,27 @@ struct MirrorShopController::Impl {
         if (team != nullptr) {
             const std::string own = enhanceGiftId();
             // Probe slightly below 0.80 so own-archetype tiles are protected
-            // even when a discardable icon cross-matches slightly higher.
+            // even when a discardable icon cross-matches slightly higher. The
+            // score is kept: `protectedByTile()` compares it against the
+            // discardable candidate instead of blanketing a radius.
             for (const AnchorMatch& m : findAll(own, 0.74f, 0.74f)) {
-                out.push_back(Mark{own, tapX(m), tapY(m), 1});
+                out.push_back(
+                    ProtectedTile{tapX(m), tapY(m), m.score, false});
             }
         }
         for (const std::string& path : rules.fusion_result) {
             if (!fusionResultMatches(path, archetype)) continue;
             for (const AnchorMatch& m : findAll(path, 0.80f)) {
-                out.push_back(Mark{path, tapX(m), tapY(m), 1});
+                out.push_back(ProtectedTile{tapX(m), tapY(m), 0.0f, true});
             }
         }
         return out;
     }
 
+    /// True when the *shop screen itself* is on screen. Only distinctive shop
+    /// UI may start a visit; see `kShopEntryAnchors`.
     bool shopVisible() {
-        if (find(kShopCoins)) return true;
-        for (const char* id : kShopPanelAnchors) {
+        for (const char* id : kShopEntryAnchors) {
             if (find(id)) return true;
         }
         return false;
@@ -747,16 +808,16 @@ struct MirrorShopController::Impl {
 
     /// True when a shop modal is on screen. `shopVisible()` alone is not enough:
     /// a keyword-refresh/confirm or power-up dialog can cover `shop_coins_assets`
-    /// and every panel anchor, and `step()` must NOT treat that frame as "left
-    /// the shop" (which would `resetAll()` and wipe the refresh sub-state).
+    /// and the shelf tabs, and `step()` must NOT treat that frame as "left the
+    /// shop" (which would `resetAll()` and wipe the refresh sub-state).
     ///
-    /// Only the single active archetype's keyword crop is probed — never all ten
-    /// crops, which would match the shelf's vertical dividers.
+    /// This only keeps an *already latched* visit alive (`step()` gates it on
+    /// `visit_active`): the full-frame `keyword_<archetype>` crop and the 16x9
+    /// `sort_button` are not probed because they false-match battle/loading art
+    /// and used to start a bogus visit mid-combat (live 12-14 23:39-23:46).
     bool dialogVisible() {
         if (find(kRefreshKeywordConfirm)) return true;
-        if (find(keywordId())) return true;
         if (find(kPowerUp)) return true;
-        if (find(kSortButton)) return true;
         if (find(kFuseToSelectKeyword)) return true;
         if (find(kFuseGiftConfirm)) return true;
         if (find(kFuseEgoGift)) return true;
@@ -1172,9 +1233,81 @@ struct MirrorShopController::Impl {
             }
         }
 
+        // Upstream `sell_gifts` (`in_shop.py:783-874`) sells every
+        // `shop_sell_list` archetype first, through the 20x21 in-panel
+        // `mirror/shop/enhance_gifts/<system>` icon at `find_element`'s default
+        // 0.80 threshold. Walking only `rules.must_be_abandoned` ignored the
+        // app's 弃置饰品体系 selection entirely, so those gifts were never
+        // recognised or sold.
+        bool has_discard_archetype = false;
+        if (team != nullptr) {
+            for (int discard : team->discard_gift_archetypes) {
+                if (discard >= 0 && discard < 10 && discard != team->archetype) {
+                    has_discard_archetype = true;
+                    break;
+                }
+            }
+        }
+        if (has_discard_archetype && team != nullptr) {
+            std::vector<ProtectedTile> protected_tiles;
+            for (const AnchorMatch& m :
+                 findAll(enhanceGiftId(), 0.74f, 0.74f)) {
+                protected_tiles.push_back(
+                    ProtectedTile{tapX(m), tapY(m), m.score, false});
+            }
+            // Own-archetype formula results are completed build pieces: never
+            // sell them, even when a discardable template cross-matches.
+            for (const std::string& path : rules.fusion_result) {
+                if (!fusionResultMatches(path, team->archetype)) continue;
+                for (const AnchorMatch& m : findAll(path, 0.80f)) {
+                    protected_tiles.push_back(
+                        ProtectedTile{tapX(m), tapY(m), 0.0f, true});
+                }
+            }
+            // Both templates centre on the same 20x21 icon, so a tight radius
+            // keeps adjacent inventory columns sellable.
+            constexpr int kSellProtectRadius = 26;
+            for (int discard : team->discard_gift_archetypes) {
+                if (discard < 0 || discard >= 10 || discard == team->archetype) {
+                    continue;
+                }
+                const std::string id =
+                    "mirror/shop/enhance_gifts/" +
+                    std::string(MirrorTeamConfig::archetypeName(discard));
+                std::vector<AnchorMatch> hits = findAll(id, 0.80f);
+                std::sort(hits.begin(), hits.end(),
+                          [](const AnchorMatch& a, const AnchorMatch& b) {
+                              const int a_row = tapY(a) / 40;
+                              const int b_row = tapY(b) / 40;
+                              if (a_row != b_row) return a_row < b_row;
+                              return tapX(a) < tapX(b);
+                          });
+                for (const AnchorMatch& gift : hits) {
+                    const int gx = tapX(gift);
+                    const int gy = tapY(gift);
+                    if (nearMark(sell_marks, id, gx, gy)) continue;
+                    // Remember the position even when protected: an own
+                    // archetype gift must never be re-evaluated every frame.
+                    noteMark(sell_marks, id, gx, gy);
+                    if (protectedByTile(protected_tiles, gx, gy, gift.score,
+                                        kSellProtectRadius)) {
+                        continue;
+                    }
+                    sell_item_pending = true;
+                    sell_pending_ticks = 0;
+                    return tap(kStateSell, id, gx, gy,
+                               "select a discardable archetype gift to sell");
+                }
+            }
+        }
+
         // Tap the discardable gifts in rules order. `sell_marks` de-dups each
         // position so an unconfirmed sell can never re-tap the same gift.
         for (const std::string& id : rules.must_be_abandoned) {
+            if (keepsWhiteGossypium() &&
+                id.find("white_gossypium") != std::string::npos) {
+                continue;
+            }
             AnchorMatch gift;
             if (!find(id, &gift)) continue;
             if (nearMark(sell_marks, id, tapX(gift), tapY(gift))) continue;
@@ -1510,6 +1643,17 @@ struct MirrorShopController::Impl {
                std::string(MirrorTeamConfig::archetypeName(archetype));
     }
 
+    /// Upstream `sell_gifts` / `fuse_useless_gifts` skip the white-gossypium
+    /// (bleed) gift while "bleed" is in `shop_sell_list`, i.e. while the team
+    /// is discarding bleed gifts (the team's own system never enters that
+    /// list, so the own-archetype check is part of the same condition).
+    bool keepsWhiteGossypium() const {
+        if (team == nullptr || team->archetype == 1) return false;
+        return std::find(team->discard_gift_archetypes.begin(),
+                         team->discard_gift_archetypes.end(),
+                         1) != team->discard_gift_archetypes.end();
+    }
+
     /// Genuine in-panel anchors only. `kFuseLabel` is deliberately excluded: it
     /// is a 14x44 full-frame crop that also matches the shop shelf's vertical
     /// dividers, which previously made the FSM believe the panel was open and
@@ -1533,7 +1677,8 @@ struct MirrorShopController::Impl {
         // Computed once per frame: own-archetype / formula-result tiles that a
         // discardable template may have cross-matched (grayscale 20x21 icons at
         // 0.80 easily match across archetypes).
-        const std::vector<Mark> protected_tiles = protectedFusionTiles(archetype);
+        const std::vector<ProtectedTile> protected_tiles =
+            protectedFusionTiles(archetype);
         // When the Fusion panel shows the craftable-formula section (>= 2
         // distinct `fuse_label` dividers), generic discardable fusion may only
         // pick tiles below the bottom divider (`in_shop.py:713`).
@@ -1570,8 +1715,10 @@ struct MirrorShopController::Impl {
                 if (dividing_line && gy <= *dividing_line) continue;
                 if (nearAnyMark(fuse_marks, gx, gy)) continue;
                 // Never generic-fuse a tile where the active archetype's icon
-                // (or one of its formula results) matches.
-                if (nearAnyMark(protected_tiles, gx, gy, protect_radius)) {
+                // (or one of its formula results) explains the tile at least as
+                // well as this discardable candidate.
+                if (protectedByTile(protected_tiles, gx, gy, gift.score,
+                                    protect_radius)) {
                     continue;
                 }
                 noteMark(fuse_marks, id, gx, gy);
@@ -1588,6 +1735,12 @@ struct MirrorShopController::Impl {
         // `shop_<system>` shelf badge). Missing the second category is why the
         // live run only saw one selectable gift while the player owned several.
         for (const std::string& id : rules.must_be_abandoned) {
+            // Upstream `fuse_useless_gifts` (`in_shop.py:560-562`) keeps the
+            // white-gossypium (bleed) gift when bleed gifts are being discarded.
+            if (keepsWhiteGossypium() &&
+                id.find("white_gossypium") != std::string::npos) {
+                continue;
+            }
             if (auto action =
                     pickFrom(id, "pick a discardable gift for fusion", 0.80f)) {
                 return action;
@@ -1604,11 +1757,15 @@ struct MirrorShopController::Impl {
                 const std::string id =
                     "mirror/shop/enhance_gifts/" +
                     std::string(MirrorTeamConfig::archetypeName(discard));
-                // Require 0.85 for 20x21 grayscale archetype badges to avoid
-                // cross-matching own-archetype icons.
+                // Upstream `find_element(..., find_type="image_with_multiple_
+                // targets")` uses its default 0.80 threshold for the 20x21
+                // `enhance_gifts/<system>` badge. 0.85 rejected every genuine
+                // discardable gift in the live 5-floor run; own-archetype (and
+                // formula) protection is enforced by `protectedByTile()` via
+                // the per-tile score comparison instead.
                 if (auto action = pickFrom(
                         id, "pick a discardable archetype gift for fusion",
-                        0.85f)) {
+                        0.80f)) {
                     return action;
                 }
             }
@@ -2522,7 +2679,14 @@ ShopAction MirrorShopController::step(const FrameView& frame,
     // unmatched frame must not wipe the visit ("卡住然后自动退出").
     const bool fuse_owns_frame =
         d.stage == Stage::Fuse && d.fuse_entered_panel && !d.fuse_done;
-    if (!d.shopVisible() && !d.dialogVisible() && !fuse_owns_frame) {
+    // A modal may keep an OPEN visit alive, but it may never start one: the
+    // dialog anchors are small generics that also match battle/loading art.
+    // Requiring a distinctive shelf/panel anchor here stops the bogus
+    // `MIRROR_SHOP_BUY` / `MIRROR_SHOP_FUSE` visits the live phone latched
+    // between combat frames.
+    const bool shop_screen = d.shopVisible();
+    const bool keeps_open_visit = d.visit_active && d.dialogVisible();
+    if (!shop_screen && !keeps_open_visit && !fuse_owns_frame) {
         d.resetAll();
         ShopAction action;
         action.handled = false;

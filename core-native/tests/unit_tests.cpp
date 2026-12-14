@@ -1811,7 +1811,9 @@ void testMidSceneEntryEnkephalin() {
 }
 
 /// Mirror Dungeon started somewhere else (mail, sinners, story, title screen):
-/// after two idle frames it re-enters the lobby via `backToLobby()`.
+/// only a *sustained* unknown screen (>= 20 frames) hands the frame to
+/// `backToLobby()`. Two transition frames used to be enough, which turned every
+/// mid-combat cut-in into a recovery detour (live 12-14 23:34:30-33).
 void testMirrorMidSceneRecovery() {
     AnchorEngine engine(std::string("C:/aalc-test-root"));
     CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
@@ -1827,6 +1829,7 @@ void testMirrorMidSceneRecovery() {
 
     aalc::TaskConfig config;
     config.mirror_keyboard_navigation = true;
+    config.stall_timeout_sec = 600;
     CHECK(runner.start("mirror_dungeon", config));
 
     std::vector<uint8_t> rgba;
@@ -1836,15 +1839,55 @@ void testMirrorMidSceneRecovery() {
     const ScriptedAnchors::Screen mail_screen = {
         {"mail/close_assets", {1210, 90, 0.93f}},
     };
-    aalc::TaskStep first = feedRecovery(script, runner, now_ms, frame, mail_screen);
-    CHECK_EQ(first.state, std::string("MIRROR_WAIT"));
-    aalc::TaskStep second = feedRecovery(script, runner, now_ms, frame, mail_screen);
-    CHECK_EQ(second.state, std::string("MIRROR_WAIT"));
-    // Two idle ticks are enough: the recovery ladder starts working.
-    aalc::TaskStep third = feedRecovery(script, runner, now_ms, frame, mail_screen);
-    CHECK_EQ(third.state, std::string("MIRROR_RECOVER_LOBBY"));
-    CHECK_EQ(third.action, std::string("tap"));
-    CHECK_EQ(third.anchor, std::string("mail/close_assets"));
+    for (int tick = 0; tick < 5; ++tick) {
+        const aalc::TaskStep step =
+            feedRecovery(script, runner, now_ms, frame, mail_screen);
+        CHECK_EQ(step.state, std::string("MIRROR_WAIT"));
+    }
+    // A battle frame restarts the streak: combat transitions are not lost
+    // screens.
+    const ScriptedAnchors::Screen combat = {
+        {"battle/pause_assets", {1179, 41, 0.93f}},
+    };
+    for (int tick = 0; tick < 3; ++tick) {
+        const aalc::TaskStep step =
+            feedRecovery(script, runner, now_ms, frame, combat);
+        CHECK_EQ(step.state, std::string("COMBAT_PLAYING"));
+    }
+    for (int tick = 0; tick < 10; ++tick) {
+        const aalc::TaskStep step =
+            feedRecovery(script, runner, now_ms, frame, mail_screen);
+        CHECK_EQ(step.state, std::string("MIRROR_WAIT"));
+    }
+
+    // A frame on which `battle/setting_assets` matches must never be tapped:
+    // the mirror map's own top-right gear sits at the same coordinates.
+    const ScriptedAnchors::Screen setting_screen = {
+        {"battle/setting_assets", {1235, 41, 0.93f}},
+    };
+    auto tapped_battle_setting = [&bridge]() {
+        for (const auto& tap : bridge.taps) {
+            if (tap.x == 1235 && tap.y == 41) return true;
+        }
+        return false;
+    };
+    aalc::TaskStep step = feedRecovery(script, runner, now_ms, frame,
+                                       setting_screen);
+    CHECK_EQ(step.state, std::string("MIRROR_WAIT"));
+    CHECK(!tapped_battle_setting());
+
+    // The sustained unknown streak finally hands the frame to the recovery
+    // ladder, and even then it only uses a safe blank-corner tap.
+    int guard = 0;
+    while (step.state != "MIRROR_RECOVER_LOBBY" && guard < 30) {
+        step = feedRecovery(script, runner, now_ms, frame, setting_screen);
+        ++guard;
+    }
+    CHECK_EQ(step.state, std::string("MIRROR_RECOVER_LOBBY"));
+    CHECK_EQ(step.action, std::string("tap"));
+    CHECK(step.anchor != "battle/setting_assets");
+    CHECK(!tapped_battle_setting());
+    CHECK(step.anchor == "blank_corner" || step.anchor == "mail/close_assets");
 }
 
 /// The generated resource bundle (`build-assets/`) mirrors the phone layout:
@@ -5493,9 +5536,10 @@ void testAntiSpinGuardAndMaintenanceWait() {
     const FrameView frame = makeFlatFrame(rgba);
 
     // A reward page that keeps showing `claim_rewards_assets` and never
-    // advances: the same anchor is tapped every tick. Without the guard the
-    // tap itself would look like progress forever; with it, `last_progress_ms`
-    // freezes after 4 taps in the window and the stall recovery fires.
+    // advances. The claim button is on a per-visit budget (the live 00:05:31-51
+    // loop tapped it 20+ times), so at most three taps land, five seconds apart,
+    // and then the page holds as a non-matched wait: the stall watchdog - not an
+    // endless tap loop - decides what happens next.
     const ScriptedAnchors::Screen stuck_reward = {
         {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
         {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
@@ -5503,13 +5547,12 @@ void testAntiSpinGuardAndMaintenanceWait() {
     script.setScreen(stuck_reward);
     int claim_taps = 0;
     bool recovered = false;
-    // 20 ticks x 2 s = 40 s of continuous tapping. If every tap refreshed the
-    // clock the run would never stall; the guard freezes it after 4 same taps
-    // and the 10 s watchdog trips *while taps are still landing*.
+    // 20 ticks x 2 s = 40 s on a page that never advances.
     for (int i = 0; i < 20; ++i) {
         now_ms += 2000;
         const aalc::TaskStep decision = runner.step(frame);
-        if (decision.anchor == "mirror/claim_reward/claim_rewards_assets") {
+        if (decision.anchor == "mirror/claim_reward/claim_rewards_assets" &&
+            decision.action == "tap") {
             ++claim_taps;
         }
         if (decision.state == "STALL_RECOVERY") {
@@ -5518,7 +5561,7 @@ void testAntiSpinGuardAndMaintenanceWait() {
             break;
         }
     }
-    CHECK(claim_taps >= 4);
+    CHECK_EQ(claim_taps, 3);
     CHECK(recovered);
     CHECK(runner.running());
     runner.stop();
@@ -6056,6 +6099,189 @@ void testAnchorEngineThresholdOverrideRaisesAndLowers() {
     }
 }
 
+/// End-of-run settlement parity (`mirror.py:573-700`), from the live
+/// 12-14 00:05:29-51 failure:
+///   * `battle_finish_confirm_assets` MUST be acknowledged before the reward
+///     ladder (`mirror.py:581`). It shares the checkmark glyph with
+///     `mirror_failed_confirm_assets`, so checking the failed-run rung first
+///     turned a victory clear into a "failed run" tap and left the result
+///     dialog half-dismissed.
+///   * `mirror_failed_confirm_assets` is a DEFEAT-only button: on a 100% clear
+///     page (`clear_assets` / `complete_mirror_100%_assets`) it must never fire.
+void testMirrorRewardBattleFinishBeatsFailedConfirm() {
+    AnchorEngine engine(std::string("C:/aalc-test-root"));
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+    aalc::TaskConfig config;
+    config.mirror_count = 1;
+    config.stall_timeout_sec = 600;
+    CHECK(runner.start("mirror_dungeon", config));
+
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    // Victory result: the battle-finish check, the settlement furniture and
+    // (because it is the same glyph) a `mirror_failed_confirm_assets` hit.
+    const ScriptedAnchors::Screen result_page = {
+        {"mirror/claim_reward/battle_statistics_assets", {200, 200, 0.93f}},
+        {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
+        {"battle/battle_finish_confirm_assets", {1059, 558, 0.93f}},
+        {"mirror/road_in_mir/mirror_failed_confirm_assets", {1096, 563, 0.93f}},
+        {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
+    };
+    aalc::TaskStep decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{result_page, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("battle/battle_finish_confirm_assets"));
+    CHECK(!tappedAny(bridge, 1096, 563));  // failed-run confirm NOT tapped
+    CHECK(!tappedAny(bridge, 1000, 500));  // claim NOT tapped under the dialog
+
+    // A real defeat: no `complete_mirror_100%` backdrop -> the failed-run
+    // confirm is legitimate.
+    const ScriptedAnchors::Screen defeat_page = {
+        {"mirror/claim_reward/battle_statistics_assets", {200, 200, 0.93f}},
+        {"mirror/road_in_mir/mirror_failed_confirm_assets", {1096, 563, 0.93f}},
+    };
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{defeat_page, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor,
+             std::string("mirror/road_in_mir/mirror_failed_confirm_assets"));
+
+    // Victory page that (falsely) matches the failed-run check: the clear
+    // backdrop wins, the claim button is the real target.
+    ScriptedAnchors script2;
+    aalc::test::MockDeviceBridge bridge2;
+    aalc::test::RecordingSink sink2;
+    aalc::TaskRunner runner2(engine, bridge2, &sink2);
+    runner2.setAnchorSource(&script2);
+    int64_t now2 = 0;
+    runner2.setClock([&now2] { return now2; });
+    CHECK(runner2.start("mirror_dungeon", config));
+    const ScriptedAnchors::Screen victory_page = {
+        {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
+        {"mirror/road_in_mir/mirror_failed_confirm_assets", {1096, 563, 0.93f}},
+        {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
+    };
+    decision = feedScreen(script2, runner2, now2, frame,
+                          ScriptStep{victory_page, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("mirror/claim_reward/claim_rewards_assets"));
+    CHECK(!tappedAny(bridge2, 1096, 563));
+    runner.stop();
+    runner2.stop();
+}
+
+/// The live 00:05:31-51 loop: `claim_rewards_assets` stays visible behind its
+/// own confirmation popup, so the ladder must prefer the popup's buttons and
+/// never re-tap the same claim button frame after frame.
+void testMirrorRewardClaimCappedAndPopupButtons() {
+    // (A) Claim alone, forever: at most three taps, five seconds apart.
+    {
+        AnchorEngine engine(std::string("C:/aalc-test-root"));
+        CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+        ScriptedAnchors script;
+        aalc::test::MockDeviceBridge bridge;
+        aalc::test::RecordingSink sink;
+        aalc::TaskRunner runner(engine, bridge, &sink);
+        runner.setAnchorSource(&script);
+        int64_t now_ms = 0;
+        runner.setClock([&now_ms] { return now_ms; });
+        aalc::TaskConfig config;
+        config.mirror_count = 1;
+        config.stall_timeout_sec = 600;
+        CHECK(runner.start("mirror_dungeon", config));
+
+        std::vector<uint8_t> rgba;
+        const FrameView frame = makeFlatFrame(rgba);
+        const ScriptedAnchors::Screen stuck = {
+            {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
+            {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
+        };
+        script.setScreen(stuck);
+        int claim_taps = 0;
+        int64_t last_tap_ms = -1;
+        for (int tick = 0; tick < 14; ++tick) {
+            now_ms += 2000;
+            const aalc::TaskStep step = runner.step(frame);
+            if (step.anchor == "mirror/claim_reward/claim_rewards_assets" &&
+                step.action == "tap") {
+                ++claim_taps;
+                if (last_tap_ms >= 0) CHECK(now_ms - last_tap_ms >= 5000);
+                last_tap_ms = now_ms;
+            }
+        }
+        CHECK_EQ(claim_taps, 3);
+        runner.stop();
+    }
+
+    // (B) Popup over the claim button: the confirm wins even though
+    //     `claim_rewards_assets` still matches behind it.
+    {
+        AnchorEngine engine(std::string("C:/aalc-test-root"));
+        CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+        ScriptedAnchors script;
+        aalc::test::MockDeviceBridge bridge;
+        aalc::test::RecordingSink sink;
+        aalc::TaskRunner runner(engine, bridge, &sink);
+        runner.setAnchorSource(&script);
+        int64_t now_ms = 0;
+        runner.setClock([&now_ms] { return now_ms; });
+        aalc::TaskConfig config;
+        config.mirror_count = 1;
+        config.stall_timeout_sec = 600;
+        CHECK(runner.start("mirror_dungeon", config));
+        std::vector<uint8_t> rgba;
+        const FrameView frame = makeFlatFrame(rgba);
+
+        const ScriptedAnchors::Screen settlement = {
+            {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
+            {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
+        };
+        aalc::TaskStep step = feedScreen(
+            script, runner, now_ms, frame, ScriptStep{settlement, {}, "tap", "", 0});
+        CHECK_EQ(step.anchor, std::string("mirror/claim_reward/claim_rewards_assets"));
+
+        // Same settlement plus the popup's confirm (claim is still visible).
+        const ScriptedAnchors::Screen popup = {
+            {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
+            {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
+            {"mirror/claim_reward/claim_rewards_confirm_assets", {800, 500, 0.93f}},
+        };
+        const std::size_t taps_before = bridge.taps.size();
+        step = feedScreen(script, runner, now_ms, frame, ScriptStep{popup, {}, "", "", 0});
+        CHECK_EQ(step.anchor,
+                 std::string("mirror/claim_reward/claim_rewards_confirm_assets"));
+        CHECK_EQ(bridge.taps.size(), taps_before + 1);
+        if (bridge.taps.size() > taps_before) {
+            CHECK_EQ(bridge.taps.back().x, 800);  // the popup confirm, not claim
+            CHECK_EQ(bridge.taps.back().y, 500);
+        }
+
+        // Popup whose right-hand button is the enkephalin / continue plate:
+        // the claim button must NOT win (that was the 20+ tap live loop).
+        const ScriptedAnchors::Screen claim_dialog = {
+            {"mirror/claim_reward/complete_mirror_100%_assets", {640, 300, 0.93f}},
+            {"mirror/claim_reward/claim_rewards_assets", {1000, 500, 0.93f}},
+            {"mirror/claim_reward/use_enkephalin_assets", {818, 543, 0.93f}},
+        };
+        const std::size_t taps_before_dialog = bridge.taps.size();
+        step = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{claim_dialog, {}, "", "", 0});
+        CHECK_EQ(step.anchor,
+                 std::string("mirror/claim_reward/use_enkephalin_assets"));
+        CHECK_EQ(bridge.taps.size(), taps_before_dialog + 1);
+        if (bridge.taps.size() > taps_before_dialog) {
+            CHECK_EQ(bridge.taps.back().x, 818);
+            CHECK_EQ(bridge.taps.back().y, 543);
+        }
+        runner.stop();
+    }
+}
+
 int main() {
     const std::vector<TestCase> tests = {
         {"luma_round_trip", testLumaRoundTrip},
@@ -6154,6 +6380,10 @@ int main() {
          testGuardRetryYieldsToShopAndRequiresCompanion},
         {"mirror_reward_ignores_enhance_checkmarks_and_bounds_retries",
          testMirrorRewardIgnoresEnhanceAndBoundsRetries},
+        {"mirror_reward_battle_finish_beats_failed_confirm",
+         testMirrorRewardBattleFinishBeatsFailedConfirm},
+        {"mirror_reward_claim_capped_and_popup_buttons",
+         testMirrorRewardClaimCappedAndPopupButtons},
         {"combat_win_rate_card_alone_does_not_inject_key_p",
          testCombatWinRateCardAloneDoesNotInjectKeyP},
         {"mirror_event_gated_by_event_screen_never_hijacks_shop",

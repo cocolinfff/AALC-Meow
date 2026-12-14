@@ -128,14 +128,16 @@ public:
 
     /**
      * True when a shop modal is on screen: `refresh_keyword_confirm_assets`,
-     * the *active* team archetype's `mirror/shop/keyword/keyword_<archetype>`,
-     * or `power_up_assets` / `sort_button_assets` /
-     * `fuse_to_select_keyword_assets` / `fuse_gift_confirm_assets` /
-     * `fuse_ego_gift_assets` / `skill_replacement_confirm_assets`.
+     * or `power_up_assets` / `fuse_to_select_keyword_assets` /
+     * `fuse_gift_confirm_assets` / `fuse_ego_gift_assets` /
+     * `skill_replacement_confirm_assets`.
      *
-     * `step()` already consults this before its "left the shop" reset, so a
-     * modal covering `shop_coins_assets` never wipes the visit. Exposed for the
-     * task runner's screen classification in the next integration step.
+     * `step()` only consults this for an *already latched* visit, so a modal
+     * covering `shop_coins_assets` never wipes the visit while it can never
+     * start one from battle/loading art. The full-frame
+     * `keyword_<archetype>` and 16x9 `sort_button` crops are deliberately not
+     * probed: they false-matched battle screens and latched bogus shop visits
+     * (live 12-14 23:39-23:46).
      *
      * Evaluates `frame` with the given seam (does not consume `step()` state).
      */

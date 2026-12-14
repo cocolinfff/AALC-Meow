@@ -84,7 +84,7 @@ elseif(AALC_OPENCV_DIR)
     if(OpenCV_FOUND)
         list(APPEND AALC_OPTIONAL_DEFINITIONS "AALC_WITH_OPENCV=1")
         list(APPEND AALC_OPTIONAL_INCLUDE_DIRS "${OpenCV_INCLUDE_DIRS}")
-        list(APPEND AALC_OPTIONAL_LIBRARIES opencv_core opencv_imgproc)
+        list(APPEND AALC_OPTIONAL_LIBRARIES opencv_core opencv_imgproc opencv_imgcodecs)
         message(STATUS "AALC: OpenCV acceleration enabled (${OpenCV_VERSION})")
     else()
         message(WARNING
