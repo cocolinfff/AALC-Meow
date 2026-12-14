@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <utility>
@@ -175,12 +177,32 @@ constexpr const char* kShopBurn = "mirror/shop/enhance_gifts/shop_burn";
 constexpr const char* kPostFuseConfirm =
     "mirror/shop/enhance_and_fuse_and_sell_confirm_assets";
 
+std::string buildAssetsDir() {
+    if (const char* env = std::getenv("AALC_BUILD_ASSETS_DIR")) {
+        if (*env != '\0') return std::string(env);
+    }
+    namespace fs = std::filesystem;
+    const char* candidates[] = {
+        "build-assets",
+        "../build-assets",
+        "../../build-assets",
+        "../../../build-assets",
+    };
+    for (const char* c : candidates) {
+        std::error_code ec;
+        if (fs::exists(fs::path(c) / "assets" / "rules.json", ec)) {
+            return fs::weakly_canonical(fs::path(c), ec).string();
+        }
+    }
+    return "build-assets";
+}
+
 // ---------------------------------------------------------------------------
 // rules.json loader against the real build-assets tree
 // ---------------------------------------------------------------------------
 
 void testRulesLoading() {
-    const std::string dir = "C:/Users/16049/.t3/projects/aalc-moew/build-assets";
+    const std::string dir = buildAssetsDir();
     const aalc::ShopRules rules = aalc::ShopRules::loadFromDir(dir);
     CHECK(rules.loaded_from_file);
     CHECK_EQ(rules.must_purchase.size(), std::size_t{5});
@@ -426,7 +448,7 @@ void testBuyMustPurchaseAndRefresh() {
     ScriptedAnchors script;
     ScriptedOcr ocr;
 
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
 
     MirrorTeamConfig team;
     team.shop_heal = false;
@@ -806,7 +828,7 @@ void testKeywordRefreshSelectsArchetypeAndVerifies() {
 void testSellFlow() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1058,7 +1080,7 @@ void testEnhanceScanGridAndClose() {
 void testFuseRequiresPanelBeforePicking() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1096,7 +1118,7 @@ void testFuseRequiresPanelBeforePicking() {
 void testFuseMissingButtonBounded() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1169,7 +1191,7 @@ void testFuseMissingButtonBounded() {
 void testFuseBoundedPass() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1267,7 +1289,7 @@ void testFuseKeywordGatedBeforeConfirm() {
 
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1325,7 +1347,7 @@ void testFusePicksSameGiftThreeTimes() {
 
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1388,7 +1410,7 @@ void testFuseTooFewGiftsExits() {
 
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1453,7 +1475,7 @@ void testFuseTooFewGiftsExits() {
 void testFuseExitNeverTapsConfirmCheckmark() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -1555,7 +1577,7 @@ void testFusePicksDiscardArchetypeGifts() {
         AnchorEngine engine;
         MirrorShopController controller;
         controller.loadRules(
-            "C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+            buildAssetsDir());
         ScriptedAnchors script;
         MirrorTeamConfig team = makeTeam();
         team.discard_gift_archetypes = {0};  // burn
@@ -1582,7 +1604,7 @@ void testFusePicksDiscardArchetypeGifts() {
         AnchorEngine engine;
         MirrorShopController controller;
         controller.loadRules(
-            "C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+            buildAssetsDir());
         ScriptedAnchors script;
         MirrorTeamConfig team = makeTeam();
         team.discard_gift_archetypes = {1};  // own bleed, malformed config
@@ -1659,7 +1681,7 @@ void enterFusionPanel(MirrorShopController& controller, MirrorTeamConfig& team,
 void testFuseRejectsLeftAltarAndOutOfRoi() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
     MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
 
@@ -1718,7 +1740,7 @@ void testFuseNeverPressesBelowTwoPicks() {
         AnchorEngine engine;
         MirrorShopController controller;
         controller.loadRules(
-            "C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+            buildAssetsDir());
         ScriptedAnchors script;
         MirrorTeamConfig team = fuseTestTeam(1, {0});  // bleed team, discard burn
 
@@ -1766,7 +1788,7 @@ void testFuseProtectsOwnArchetypeAndFormulaTiles() {
 
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
     MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
 
@@ -1814,7 +1836,7 @@ void testFuseTwoGenuinePicksWithNinetyPressesFuse() {
 
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
     MirrorTeamConfig team = fuseTestTeam(1, {0});  // bleed team, discard burn
 
@@ -1849,6 +1871,293 @@ void testFuseTwoGenuinePicksWithNinetyPressesFuse() {
                       {kEgoConfirm, {602, 531, 0.95f}}});
     action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
     CHECK_STR(action.anchor, kEgoConfirm);
+}
+
+// ---------------------------------------------------------------------------
+// System/formula fusion (`fuse_system_gifts`, `in_shop.py:683-782`)
+// ---------------------------------------------------------------------------
+
+constexpr const char* kEnhanceGiftBurn = "mirror/shop/enhance_gifts/burn";
+constexpr const char* kBurnFormula = "mirror/shop/fusion_result/burn_1";
+constexpr const char* kAbandoned1 =
+    "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+/// >= 2 `fuse_label` dividers + an own-archetype `fusion_result` card above the
+/// bottom divider: tap that ONE recipe card (no 3-gift selection and no
+/// `fuse_ego_gift_assets`), confirm `enhance_and_fuse_and_sell_confirm_assets`,
+/// then collect `ego_gift_get_confirm_assets`.
+void testFuseSystemFormulaRecipe() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    // `fuse_label` sits at x=630 (~0.492 * 1280), left of column 1's centre:
+    // it must still be recognised inside the right-hand list region.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti({{kFuseLabel, {{630, 200, 0.92f}, {630, 380, 0.92f}}},
+                     {kBurnFormula, {{704, 300, 0.95f}}}});
+
+    ShopAction action = step();
+    CHECK(action.anchor != kBurnFormula);
+    action = step();
+    CHECK(action.anchor != kBurnFormula);
+    action = step();
+    CHECK_STR(action.state, "MIRROR_SHOP_FUSE");
+    CHECK_STR(action.action, "tap");
+    CHECK_STR(action.anchor, kBurnFormula);
+    CHECK_EQ(action.x, 704);
+    CHECK_EQ(action.y, 300);
+    CHECK(action.anchor != kFuseEgoGift);
+
+    // Tapping the recipe card opens the preview confirm directly.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPostFuseConfirm, {740, 584, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kPostFuseConfirm);
+    CHECK_STR(action.action, "tap");
+    CHECK(action.anchor != kFuseEgoGift);
+
+    // Collect the crafted formula gift.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kEgoConfirm, {602, 531, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kEgoConfirm);
+    CHECK_STR(action.action, "tap");
+    CHECK(action.anchor != kFuseEgoGift);
+
+    // After collection it re-checks the panel; with no recipe left it exits.
+    script.setMulti({{kFuseLabel, {{630, 200, 0.92f}, {630, 380, 0.92f}}}});
+    int extra_formula_taps = 0;
+    int fuse_button_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 16; ++tick) {
+        action = step();
+        if (action.anchor == kBurnFormula && action.action == "tap") {
+            ++extra_formula_taps;
+        }
+        if (action.anchor == kFuseEgoGift && action.action == "tap") {
+            ++fuse_button_taps;
+        }
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK_EQ(extra_formula_taps, 0);
+    CHECK_EQ(fuse_button_taps, 0);
+    CHECK(reached_leave);
+}
+
+/// Priority 2 fallback: >= 2 dividers and no `fusion_result` sprite, but an
+/// own-archetype gift icon above the bottom divider -> tap it, confirm, collect.
+void testFuseSystemFallbackOwnGiftAboveDivider() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti({{kFuseLabel, {{630, 200, 0.92f}, {630, 380, 0.92f}}},
+                     {kEnhanceGiftBurn, {{704, 300, 0.95f}}}});
+
+    ShopAction action = step();
+    CHECK(action.anchor != kEnhanceGiftBurn);
+    action = step();
+    CHECK(action.anchor != kEnhanceGiftBurn);
+    action = step();
+    CHECK_STR(action.state, "MIRROR_SHOP_FUSE");
+    CHECK_STR(action.action, "tap");
+    CHECK_STR(action.anchor, kEnhanceGiftBurn);
+    CHECK_EQ(action.x, 704);
+    CHECK_EQ(action.y, 300);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPostFuseConfirm, {740, 584, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kPostFuseConfirm);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kEgoConfirm, {602, 531, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kEgoConfirm);
+    CHECK_STR(action.action, "tap");
+}
+
+/// Only one distinct `fuse_label` divider (duplicates on the same row merge):
+/// there is no craftable formula section, so neither the own-archetype gift
+/// nor its formula result may ever be tapped.
+void testFuseSystemNeedsTwoDividers() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    // Two detections of the same divider row (y=200 and y=215 are within the
+    // 35 px de-duplication window at 720p) -> only one distinct divider.
+    script.setMulti({{kFuseLabel, {{630, 200, 0.92f}, {640, 215, 0.92f}}},
+                     {kEnhanceGiftBurn, {{704, 300, 0.95f}}},
+                     {kBurnFormula, {{704, 400, 0.95f}}}});
+
+    int own_taps = 0;
+    int formula_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 20; ++tick) {
+        const ShopAction action = step();
+        if (action.anchor == kEnhanceGiftBurn && action.action == "tap") {
+            ++own_taps;
+        }
+        if (action.anchor == kBurnFormula && action.action == "tap") {
+            ++formula_taps;
+        }
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK_EQ(own_taps, 0);
+    CHECK_EQ(formula_taps, 0);
+    CHECK(reached_leave);
+}
+
+/// With >= 2 dividers, a `fusion_result` card BELOW the bottom divider is never
+/// crafted; generic discardable fusion likewise only picks tiles below it.
+void testFuseSystemIgnoresBelowDividerAndGenericProtectsTop() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti(
+        {{kFuseLabel, {{630, 200, 0.92f}, {630, 380, 0.92f}}},
+         {kBurnFormula, {{704, 480, 0.95f}}},  // below the dividing line
+         {kAbandoned1,
+          {{704, 300, 0.95f},  // above the divider: protected from generic fuse
+           {900, 480, 0.95f}}}});
+
+    const ShopAction pick = step();
+    CHECK_STR(pick.anchor, kAbandoned1);
+    CHECK_STR(pick.action, "tap");
+    CHECK_EQ(pick.x, 900);
+    CHECK_EQ(pick.y, 480);
+
+    int above_taps = 0;
+    int formula_taps = 0;
+    int below_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 24; ++tick) {
+        const ShopAction action = step();
+        if (action.anchor == kAbandoned1 && action.action == "tap") {
+            if (action.x == 704 && action.y == 300) ++above_taps;
+            if (action.x == 900 && action.y == 480) ++below_taps;
+        }
+        if (action.anchor == kBurnFormula && action.action == "tap") {
+            ++formula_taps;
+        }
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK_EQ(above_taps, 0);
+    CHECK_EQ(below_taps, 0);
+    CHECK_EQ(formula_taps, 0);
+    CHECK(reached_leave);
+}
+
+/// After generic fusion scrolled the list down, the system-fusion phase scrolls
+/// it back UP (`gifts_list_block`, `dy = -500 * scale`) before inspecting the
+/// `fuse_label` dividers or crafting anything.
+void testFuseSystemScrollsUpAfterUselessFusion() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules(buildAssetsDir());
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kGiftsListBlock, {1200, 300, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti({{kFuseLabel, {{630, 200, 0.92f}, {630, 380, 0.92f}}},
+                     {kBurnFormula, {{704, 300, 0.95f}}}});
+
+    // Generic fusion's first move is the downward drag (`dy = +500 * scale`).
+    ShopAction action = step();
+    CHECK_STR(action.anchor, kGiftsListBlock);
+    CHECK_STR(action.action, "swipe");
+    CHECK_EQ(action.x, 1200);
+    CHECK_EQ(action.y, 300);
+    CHECK_EQ(action.x2, 1200);
+    CHECK_EQ(action.y2, 550);
+
+    int scroll_ups = 0;
+    int premature_formula_taps = 0;
+    for (int tick = 0; tick < 10; ++tick) {
+        action = step();
+        if (action.anchor == kGiftsListBlock && action.action == "swipe") {
+            // Scroll back UP: `dy = -500 * scale` = -250 at 720p.
+            CHECK_EQ(action.x2, action.x);
+            CHECK_EQ(action.y2, action.y - 250);
+            ++scroll_ups;
+            break;
+        }
+        if (action.anchor == kBurnFormula && action.action == "tap") {
+            ++premature_formula_taps;
+        }
+    }
+    CHECK_EQ(scroll_ups, 1);
+    CHECK_EQ(premature_formula_taps, 0);
+
+    // Only after the scroll-up is the recipe card above the divider tapped.
+    action = step();
+    CHECK_STR(action.anchor, kBurnFormula);
+    CHECK_STR(action.action, "tap");
+    CHECK_EQ(action.x, 704);
+    CHECK_EQ(action.y, 300);
 }
 
 // ---------------------------------------------------------------------------
@@ -2154,7 +2463,7 @@ void testLeaveBoundedExit() {
 void testStageOrdering() {
     AnchorEngine engine;
     MirrorShopController controller;
-    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    controller.loadRules(buildAssetsDir());
     ScriptedAnchors script;
 
     MirrorTeamConfig team;
@@ -2222,6 +2531,11 @@ int main() {
     testFuseNeverPressesBelowTwoPicks();
     testFuseProtectsOwnArchetypeAndFormulaTiles();
     testFuseTwoGenuinePicksWithNinetyPressesFuse();
+    testFuseSystemFormulaRecipe();
+    testFuseSystemFallbackOwnGiftAboveDivider();
+    testFuseSystemNeedsTwoDividers();
+    testFuseSystemIgnoresBelowDividerAndGenericProtectsTop();
+    testFuseSystemScrollsUpAfterUselessFusion();
     testSkillReplaceThreeCoins();
     testSkillReplaceOffsetAndModeSequence();
     testSkillReplaceSuperShopSlots();

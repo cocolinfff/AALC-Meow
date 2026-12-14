@@ -59,6 +59,7 @@ constexpr const char* kFuseToSelectKeyword =
 constexpr const char* kFuseNinety = "mirror/shop/fuse_90%_assets";
 constexpr const char* kFuseEgoGift = "mirror/shop/fuse_ego_gift_assets";
 constexpr const char* kFuseGiftConfirm = "mirror/shop/fuse_gift_confirm_assets";
+constexpr const char* kFuseLabel = "mirror/shop/fuse_label";
 
 constexpr const char* kEnhanceEntry = "mirror/shop/enhance_gifts_assets";
 constexpr const char* kPowerUp = "mirror/shop/power_up_assets";
@@ -137,6 +138,23 @@ constexpr double kFusionListBottomFrac = 0.97; ///< 698 px
 constexpr int kMinFusePicks = 2;
 /// Upstream's normal-fusion target (`for sequence in range(3)`).
 constexpr int kUpstreamFusePicks = 3;
+
+/// `fuse_label` sits to the left of column 1 (upstream `first_gift = gift[0] +
+/// 95 * scale`, `in_shop.py:404`), so the right-hand list ROI for the section
+/// dividers starts a little further left than the gift-tile ROI while still
+/// excluding the shop shelf dividers on the far left.
+constexpr double kFuseLabelLeftFrac = 0.45;   ///< 576 px at 720p
+constexpr double kFuseLabelRightFrac = 0.99;  ///< 1267 px
+constexpr double kFuseLabelTopFrac = 0.18;    ///< 130 px
+constexpr double kFuseLabelBottomFrac = 0.97; ///< 698 px
+/// Two `fuse_label` detections within this many 720p pixels along y are the
+/// same divider row.
+constexpr int kFuseLabelDedupY720 = 35;
+/// Cap successful formula/system fusions per shop visit.
+constexpr int kMaxSystemFuseCrafts = 4;
+/// Ticks to wait for the formula-fusion confirm/collect dialog after tapping
+/// a recipe card above the dividing line.
+constexpr int kSystemConfirmTimeout = 5;
 
 enum class Stage {
     SkillReplace = 0,
@@ -499,6 +517,8 @@ struct MirrorShopController::Impl {
         PickGifts,
         PressFuse,
         ConfirmFuse,  ///< post-fuse preview dialog (`enhance_and_fuse_and_sell_confirm_assets`)
+        FuseSystem,   ///< `fuse_system_gifts`: craft formula/system gifts above the divider
+        SystemConfirm, ///< confirm + collect a crafted formula gift
         ExitPanel,
     };
     FusePhase fuse_phase = FusePhase::Open;
@@ -520,7 +540,24 @@ struct MirrorShopController::Impl {
     /// One downward drag per cycle (`in_shop.py:671-675`) to reveal gifts below
     /// the fold before giving up with fewer than three selectable tiles.
     bool fuse_scrolled = false;
+    /// Persistent "the gift list was dragged down" latch so the system-fusion
+    /// phase scrolls the list back to the top (`dy = -500 * scale`) before
+    /// looking for the craftable formula section.
+    bool fuse_list_scrolled_down = false;
     std::vector<Mark> fuse_marks;
+
+    // System/formula fusion (`in_shop.py:683-782`, `fuse_system_gifts`).
+    bool system_entered = false;
+    bool system_done = false;
+    int system_crafted = 0;
+    int system_poll = 0;
+    int system_confirm_taps = 0;
+    std::string system_candidate_id;
+    int system_candidate_x = 0;
+    int system_candidate_y = 0;
+    bool system_candidate_is_formula = false;
+    /// Positions above the dividing line that failed to open a craftable dialog.
+    std::vector<Mark> system_tried;
 
     // Enhance.
     bool enhance_panel_open = false;
@@ -606,6 +643,63 @@ struct MirrorShopController::Impl {
         const int top = static_cast<int>(std::lround(kFusionListTopFrac * fh));
         const int bottom = static_cast<int>(std::lround(kFusionListBottomFrac * fh));
         return x >= left && x <= right && y >= top && y <= bottom;
+    }
+
+    /// True when a `mirror/shop/fuse_label` hit belongs to the right-hand
+    /// fusion panel list. The dividers sit ~47 px left of column 1's centre
+    /// (`in_shop.py:404`), so the left edge is relaxed to 0.45 * width while
+    /// still excluding the shop shelf dividers on the far left.
+    bool inFuseLabelRegion(int x, int y) const {
+        const int fw = frame.width > 0 ? frame.width : 1280;
+        const int fh = frame.height > 0 ? frame.height : 720;
+        const int left = static_cast<int>(std::lround(kFuseLabelLeftFrac * fw));
+        const int right = static_cast<int>(std::lround(kFuseLabelRightFrac * fw));
+        const int top = static_cast<int>(std::lround(kFuseLabelTopFrac * fh));
+        const int bottom =
+            static_cast<int>(std::lround(kFuseLabelBottomFrac * fh));
+        return x >= left && x <= right && y >= top && y <= bottom;
+    }
+
+    /// Distinct `fuse_label` divider rows in the right-hand list, sorted by
+    /// `(y, x)`. Upstream `fuse_system_gifts` relies on at least two visible
+    /// dividers (a craftable-formula section above the bottom one); duplicate
+    /// detections of the same bar are merged within ~35 px along y at 720p.
+    std::vector<std::pair<int, int>> fuseLabelPoints() {
+        std::vector<std::pair<int, int>> hits;
+        for (const AnchorMatch& m : findAll(kFuseLabel, 0.85f, 0.85f)) {
+            const int x = tapX(m);
+            const int y = tapY(m);
+            if (!inFuseLabelRegion(x, y)) continue;
+            hits.emplace_back(x, y);
+        }
+        std::sort(hits.begin(), hits.end(),
+                  [](const std::pair<int, int>& a,
+                     const std::pair<int, int>& b) {
+                      if (a.second != b.second) return a.second < b.second;
+                      return a.first < b.first;
+                  });
+        const int dedup =
+            std::max(1, scaledUpstream(kFuseLabelDedupY720, frame.height));
+        std::vector<std::pair<int, int>> unique;
+        for (const auto& point : hits) {
+            bool duplicate = false;
+            for (const auto& kept : unique) {
+                if (std::abs(point.second - kept.second) <= dedup) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) unique.push_back(point);
+        }
+        return unique;
+    }
+
+    /// Bottom-most visible divider row, or `nullopt` when fewer than two
+    /// distinct `fuse_label` dividers are on screen (no craftable section).
+    std::optional<int> fuseDividingLine() {
+        const std::vector<std::pair<int, int>> points = fuseLabelPoints();
+        if (points.size() < 2) return std::nullopt;
+        return points.back().second;
     }
 
     /// Tiles that must never be offered to *generic* fusion:
@@ -1440,15 +1534,20 @@ struct MirrorShopController::Impl {
         // discardable template may have cross-matched (grayscale 20x21 icons at
         // 0.80 easily match across archetypes).
         const std::vector<Mark> protected_tiles = protectedFusionTiles(archetype);
+        // When the Fusion panel shows the craftable-formula section (>= 2
+        // distinct `fuse_label` dividers), generic discardable fusion may only
+        // pick tiles below the bottom divider (`in_shop.py:713`).
+        const std::optional<int> dividing_line = fuseDividingLine();
 
         // Tile pitch is ~95 px at 720p; a 72x74 `fusion_result` center sits
         // ~35 px from its 20x21 corner badge, so protect within half a tile
         // (52 px at 720p) without touching adjacent tiles.
         const int protect_radius = scaledUpstream(104, frame.height);
 
-        const auto pickFrom = [this, &protected_tiles, protect_radius](
-                                  const std::string& id, std::string message,
-                                  float min_score)
+        const auto pickFrom = [this, &protected_tiles, protect_radius,
+                               &dividing_line](const std::string& id,
+                                               std::string message,
+                                               float min_score)
             -> std::optional<ShopAction> {
             std::vector<AnchorMatch> hits = findAll(id, min_score);
             // Upstream `processing_coordinates` sorts top-to-bottom, then
@@ -1466,6 +1565,9 @@ struct MirrorShopController::Impl {
                 const int gy = tapY(gift);
                 // Right-hand inventory only: never the left fusion altar.
                 if (!inFusionGiftList(gx, gy)) continue;
+                // Never feed the top craftable-formula section to generic
+                // discardable fusion.
+                if (dividing_line && gy <= *dividing_line) continue;
                 if (nearAnyMark(fuse_marks, gx, gy)) continue;
                 // Never generic-fuse a tile where the active archetype's icon
                 // (or one of its formula results) matches.
@@ -1522,6 +1624,11 @@ struct MirrorShopController::Impl {
     /// A cycle ends either in a collected gift (`success`) or in a timeout.
     /// `fuse_tries` bounds *every* attempt; `fuse_cycles` counts successes only,
     /// so a broken frame can never make a stalled panel look productive.
+    ///
+    /// Generic discardable fusion is only phase 1 of upstream `fuse_gift`
+    /// (`in_shop.py:929-960`): once no more useless gifts can be fused, the
+    /// system/formula phase (`fuse_system_gifts`) runs in the same panel before
+    /// it may be closed.
     void completeFuseCycle(bool success) {
         ++fuse_tries;
         if (success) ++fuse_cycles;
@@ -1531,18 +1638,34 @@ struct MirrorShopController::Impl {
         fuse_wait = 0;
         fuse_scrolled = false;
         fuse_marks.clear();
-        if (fuse_cycles >= 3 || fuse_tries >= 4) {
-            fuse_done = true;
-            return;
-        }
-        if (!success) {
-            // The panel is open but stuck: leave it instead of retrying forever.
-            fuse_phase = FusePhase::ExitPanel;
-            fuse_exit_taps = 0;
+        const bool useless_exhausted = fuse_cycles >= 3 || fuse_tries >= 4;
+        if (useless_exhausted || !success) {
+            if (system_done) {
+                fuse_done = true;
+                return;
+            }
+            fuse_phase = FusePhase::FuseSystem;
+            system_poll = 0;
+            system_confirm_taps = 0;
             return;
         }
         // Back to the open panel so the next cycle re-opens the fuse tab.
         fuse_phase = FusePhase::Open;
+    }
+
+    /// System/formula fusion is finished: close the panel only after both
+    /// generic and system fusion have completed.
+    void finishSystemFusion() {
+        system_done = true;
+        system_poll = 0;
+        system_confirm_taps = 0;
+        system_tried.clear();
+        if (fusePanelOpen()) {
+            fuse_phase = FusePhase::ExitPanel;
+            fuse_exit_taps = 0;
+        } else {
+            fuse_done = true;
+        }
     }
 
     std::optional<ShopAction> stepFuse(const MirrorTeamConfig& cfg) {
@@ -1696,6 +1819,7 @@ struct MirrorShopController::Impl {
                             AnchorMatch block;
                             if (find(kGiftsListBlock, &block)) {
                                 fuse_scrolled = true;
+                                fuse_list_scrolled_down = true;
                                 fuse_wait = 0;
                                 // Drag the scrollbar handle DOWN (`y -> y+dy`),
                                 // exactly like upstream `mouse_drag(..., dy=500)`
@@ -1781,6 +1905,185 @@ struct MirrorShopController::Impl {
                         continue;
                     }
                     return wait(kStateFuse, "fuse: waiting for the fusion confirm");
+                }
+                case FusePhase::FuseSystem: {
+                    // Upstream `fuse_system_gifts` (`in_shop.py:683-782`).
+                    if (!system_entered) {
+                        system_entered = true;
+                        system_tried.clear();
+                        system_poll = 0;
+                        system_confirm_taps = 0;
+                    }
+                    if (system_crafted >= kMaxSystemFuseCrafts) {
+                        finishSystemFusion();
+                        continue;
+                    }
+                    // (a) Scroll the gift list back to the top so the craftable
+                    // formula section (above the bottom divider) is visible.
+                    if (fuse_list_scrolled_down) {
+                        AnchorMatch block;
+                        if (find(kGiftsListBlock, &block)) {
+                            fuse_list_scrolled_down = false;
+                            return swipe(
+                                kStateFuse, kGiftsListBlock, tapX(block),
+                                tapY(block), tapX(block),
+                                tapY(block) -
+                                    scaledUpstream(500, frame.height),
+                                kSwipeDurationMs,
+                                "scroll the fusion gift list to the top");
+                        }
+                        fuse_list_scrolled_down = false;
+                    }
+                    // (b) >= 2 distinct divider rows are required; otherwise
+                    // there is no craftable formula section on screen.
+                    const std::vector<std::pair<int, int>> labels =
+                        fuseLabelPoints();
+                    if (labels.size() < 2) {
+                        finishSystemFusion();
+                        continue;
+                    }
+                    const int dividing_line = labels.back().second;
+                    const int archetype =
+                        team != nullptr ? team->archetype : 0;
+                    const int dedup_radius = 24;
+
+                    bool tapped = false;
+                    bool is_formula = false;
+                    std::string candidate_id;
+                    int candidate_x = 0;
+                    int candidate_y = 0;
+
+                    // Priority 1: own-archetype `rules.fusion_result` cards
+                    // strictly above the bottom divider.
+                    for (const std::string& path : rules.fusion_result) {
+                        if (!fusionResultMatches(path, archetype)) continue;
+                        std::vector<AnchorMatch> hits = findAll(path, 0.80f);
+                        std::sort(hits.begin(), hits.end(),
+                                  [](const AnchorMatch& a,
+                                     const AnchorMatch& b) {
+                                      if (tapY(a) != tapY(b)) {
+                                          return tapY(a) < tapY(b);
+                                      }
+                                      return tapX(a) < tapX(b);
+                                  });
+                        for (const AnchorMatch& hit : hits) {
+                            const int hx = tapX(hit);
+                            const int hy = tapY(hit);
+                            if (!inFusionGiftList(hx, hy)) continue;
+                            if (hy >= dividing_line) continue;
+                            if (nearAnyMark(system_tried, hx, hy,
+                                            dedup_radius)) {
+                                continue;
+                            }
+                            candidate_id = path;
+                            candidate_x = hx;
+                            candidate_y = hy;
+                            tapped = true;
+                            is_formula = true;
+                            break;
+                        }
+                        if (tapped) break;
+                    }
+
+                    // Priority 2: fallback own-archetype gift icons above the
+                    // divider when no formula-result sprite matched.
+                    if (!tapped) {
+                        std::vector<AnchorMatch> hits =
+                            findAll(enhanceGiftId(), 0.80f);
+                        std::sort(hits.begin(), hits.end(),
+                                  [](const AnchorMatch& a,
+                                     const AnchorMatch& b) {
+                                      if (tapY(a) != tapY(b)) {
+                                          return tapY(a) < tapY(b);
+                                      }
+                                      return tapX(a) < tapX(b);
+                                  });
+                        std::vector<std::pair<int, int>> accepted;
+                        for (const AnchorMatch& hit : hits) {
+                            const int hx = tapX(hit);
+                            const int hy = tapY(hit);
+                            if (!inFusionGiftList(hx, hy)) continue;
+                            if (hy >= dividing_line) continue;
+                            if (nearAnyMark(system_tried, hx, hy,
+                                            dedup_radius)) {
+                                continue;
+                            }
+                            bool duplicate = false;
+                            for (const auto& kept : accepted) {
+                                if (std::abs(hx - kept.first) <= dedup_radius &&
+                                    std::abs(hy - kept.second) <=
+                                        dedup_radius) {
+                                    duplicate = true;
+                                    break;
+                                }
+                            }
+                            if (duplicate) continue;
+                            accepted.emplace_back(hx, hy);
+                            candidate_id = enhanceGiftId();
+                            candidate_x = hx;
+                            candidate_y = hy;
+                            tapped = true;
+                            is_formula = false;
+                            break;
+                        }
+                    }
+
+                    if (!tapped) {
+                        finishSystemFusion();
+                        continue;
+                    }
+
+                    system_candidate_id = candidate_id;
+                    system_candidate_x = candidate_x;
+                    system_candidate_y = candidate_y;
+                    system_candidate_is_formula = is_formula;
+                    system_poll = 0;
+                    system_confirm_taps = 0;
+                    fuse_phase = FusePhase::SystemConfirm;
+                    return tap(kStateFuse, candidate_id, candidate_x,
+                               candidate_y,
+                               is_formula ? "craft a formula gift above the divider"
+                                          : "craft a system gift above the divider");
+                }
+                case FusePhase::SystemConfirm: {
+                    // After tapping a recipe card above the divider the game
+                    // opens the preview confirm directly; no gift picking and
+                    // no `fuse_ego_gift_assets` tap.
+                    AnchorMatch ego_confirm;
+                    if (find(kEgoGiftConfirm, &ego_confirm)) {
+                        ++system_crafted;
+                        system_tried.clear();
+                        system_poll = 0;
+                        system_confirm_taps = 0;
+                        fuse_phase = FusePhase::FuseSystem;
+                        return tap(kStateFuse, kEgoGiftConfirm,
+                                   tapX(ego_confirm), tapY(ego_confirm),
+                                   system_candidate_is_formula
+                                       ? "collect the crafted formula gift"
+                                       : "collect the crafted system gift");
+                    }
+                    if (++system_poll > kSystemConfirmTimeout) {
+                        // The tapped card was not actually craftable (e.g. a
+                        // fallback icon above the divider): skip that position
+                        // and try the next candidate above the divider.
+                        noteMark(system_tried, system_candidate_id,
+                                 system_candidate_x, system_candidate_y, 24);
+                        system_poll = 0;
+                        system_confirm_taps = 0;
+                        fuse_phase = FusePhase::FuseSystem;
+                        continue;
+                    }
+                    AnchorMatch confirm;
+                    if (system_confirm_taps < 2 &&
+                        find(kSellConfirm, &confirm)) {
+                        ++system_confirm_taps;
+                        return tap(kStateFuse, kSellConfirm, tapX(confirm),
+                                   tapY(confirm),
+                                   "confirm the formula fusion");
+                    }
+                    return wait(kStateFuse,
+                                "fuse: waiting for the formula fusion confirm",
+                                400);
                 }
                 case FusePhase::ExitPanel: {
                     if (!fusePanelOpen()) {
@@ -2121,7 +2424,19 @@ struct MirrorShopController::Impl {
         fuse_exit_taps = 0;
         fuse_wait = 0;
         fuse_scrolled = false;
+        fuse_list_scrolled_down = false;
         fuse_marks.clear();
+
+        system_entered = false;
+        system_done = false;
+        system_crafted = 0;
+        system_poll = 0;
+        system_confirm_taps = 0;
+        system_candidate_id.clear();
+        system_candidate_x = 0;
+        system_candidate_y = 0;
+        system_candidate_is_formula = false;
+        system_tried.clear();
 
         enhance_panel_open = false;
         enhance_sort_done = false;
