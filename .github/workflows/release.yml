@@ -121,14 +121,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages (platform 35, build-tools 35.0.0, NDK 27, CMake 3.22.1)
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install \
+          SDKMANAGER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install \
             "${ANDROID_PLATFORM_PKG}" \
             "${ANDROID_BUILD_TOOLS_PKG}" \
             "${ANDROID_NDK_PKG}" \
