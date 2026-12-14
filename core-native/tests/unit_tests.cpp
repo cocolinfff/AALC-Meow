@@ -524,11 +524,19 @@ void testAnchorEngineFallback() {
     CHECK(daily.find("\"dry_run\":true") != std::string::npos);
     CHECK(daily.find("\"step\":") != std::string::npos);
 #ifdef AALC_WITH_OPENCV
-    CHECK(daily.find("\"action\":\"tap\"") != std::string::npos);
+    CHECK(daily.find("\"ok\":true") != std::string::npos);
+    CHECK(bridge.taps.empty());
 #else
-    // Without OpenCV the step refuses to act instead of guessing.
-    CHECK(daily.find("\"ok\":false") != std::string::npos);
-    CHECK(daily.find("AALC_WITH_OPENCV") != std::string::npos);
+    // `aalc_core_static` may be built with or without OpenCV (PRIVATE define);
+    // without OpenCV it reports AALC_WITH_OPENCV, and with OpenCV against the
+    // synthetic missing-sprite root it refuses to tap (`matched:false`).
+    const bool no_opencv =
+        daily.find("\"ok\":false") != std::string::npos &&
+        daily.find("AALC_WITH_OPENCV") != std::string::npos;
+    const bool opencv_no_match =
+        daily.find("\"ok\":true") != std::string::npos &&
+        daily.find("\"matched\":false") != std::string::npos;
+    CHECK(no_opencv || opencv_no_match);
     CHECK(bridge.taps.empty());
 #endif
     engine.resetDailyStep();
