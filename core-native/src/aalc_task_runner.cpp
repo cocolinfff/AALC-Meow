@@ -4175,13 +4175,18 @@ struct TaskRunner::Impl {
     bool handleMirrorInitGift(const FrameView& frame, TaskStep& step) {
         if (task != "mirror_dungeon") return false;
 
-        // The acquired-gift popup outranks everything else on either page.
-        Hit got_confirm = probe(frame, id::kMirrorGiftGetConfirm, SearchWindow::Clam);
-        if (got_confirm.found) {
-            step = tapStep("MIRROR_GIFT_GOT", id::kMirrorGiftGetConfirm,
-                           got_confirm.match.tap_x, got_confirm.match.tap_y, 900,
-                           "confirm acquired starting E.G.O gift");
-            return true;
+        // The acquired-gift popup outranks everything else on either page —
+        // except while a shop visit is latched: `ego_gift_get_confirm_assets`
+        // is also the shop's purchase/result plate and belongs to its FSM.
+        if (!shop_controller.visitActive()) {
+            Hit got_confirm =
+                probe(frame, id::kMirrorGiftGetConfirm, SearchWindow::Clam);
+            if (got_confirm.found) {
+                step = tapStep("MIRROR_GIFT_GOT", id::kMirrorGiftGetConfirm,
+                               got_confirm.match.tap_x, got_confirm.match.tap_y,
+                               900, "confirm acquired starting E.G.O gift");
+                return true;
+            }
         }
 
         Hit search_on = find(frame, id::kMirrorGiftSearchOn);
@@ -4791,16 +4796,22 @@ struct TaskRunner::Impl {
         //   advantage_check -> gain_a_ego_depending_on_result -> effect_confirm
         // `ego_gift_get_confirm_assets` is a 38x37 icon: Clam only (upstream's
         // default model), never Normal/Aggressive.
-        const Hit gift_confirm =
-            probe(frame, id::kMirrorGiftGetConfirm, SearchWindow::Clam);
-        if (gift_confirm.found &&
-            tapsOf(id::kMirrorGiftGetConfirm) <
-                tapBudgetFor(id::kMirrorGiftGetConfirm)) {
-            noteTapOf(id::kMirrorGiftGetConfirm);
-            step = tapStep("MIRROR_EVENT", id::kMirrorGiftGetConfirm,
-                           gift_confirm.match.tap_x, gift_confirm.match.tap_y, 900,
-                           "confirm the acquired E.G.O gift");
-            return true;
+        // While a shop visit is latched, this shared plate is the shop's
+        // purchase/result dialog — never the event rung's (live 12-14
+        // 22:25:01-05).
+        if (!shop_controller.visitActive()) {
+            const Hit gift_confirm =
+                probe(frame, id::kMirrorGiftGetConfirm, SearchWindow::Clam);
+            if (gift_confirm.found &&
+                tapsOf(id::kMirrorGiftGetConfirm) <
+                    tapBudgetFor(id::kMirrorGiftGetConfirm)) {
+                noteTapOf(id::kMirrorGiftGetConfirm);
+                step = tapStep("MIRROR_EVENT", id::kMirrorGiftGetConfirm,
+                               gift_confirm.match.tap_x,
+                               gift_confirm.match.tap_y, 900,
+                               "confirm the acquired E.G.O gift");
+                return true;
+            }
         }
         static const LadderEntry head_ladder[] = {
             {id::kEventUnknown, 900},
@@ -5680,7 +5691,17 @@ struct TaskRunner::Impl {
         // checked after the map rung the map handler would steal every frame,
         // lose the bus under the modal, and pan forever (live phone
         // 21:17:24-21:18:13: an acquired E.G.O gift popup over the map).
-        if (handleMirrorAcquireGift(frame, last_combat_step)) return last_combat_step;
+        // Never let the mid-run acquire-gift rung steal a shop dialog:
+        // `ego_gift_get_confirm_assets` is shared by the shop's "gift acquired"
+        // plate and the acquire popup. Live 12-14 22:25:01-05: `MIRROR_SHOP_BUY`
+        // tapped a shelf gift (`buy_pending = true`), then this rung tapped the
+        // confirm first, so the shop stage waited three ticks for a purchase
+        // dialog that had already been dismissed. While a shop visit is latched
+        // the shop FSM owns its own dialogs.
+        if (!shop_controller.visitActive() &&
+            handleMirrorAcquireGift(frame, last_combat_step)) {
+            return last_combat_step;
+        }
         if (handleMirrorRewardCard(frame, last_combat_step)) return last_combat_step;
         // Gift refusal / confirm popups. Strictly Clam: these are small plates
         // (`refuse_gift_assets` is 94x14 px) that false-matched Event screens
@@ -5696,13 +5717,19 @@ struct TaskRunner::Impl {
             {id::kMirrorAcquireGiftSelect, 1200,
              "confirm the refused E.G.O gift"},
         };
-        for (const auto& rung : gift_rungs) {
-            const Hit hit = probe(frame, rung.id_id, SearchWindow::Clam);
-            if (!hit.found) continue;
-            if (tapsOf(rung.id_id) >= tapBudgetFor(rung.id_id)) continue;
-            noteTapOf(rung.id_id);
-            return tapStep("MIRROR_GIFT", rung.id_id, hit.match.tap_x,
-                           hit.match.tap_y, rung.settle_ms, rung.message);
+        // These plates include `ego_gift_get_confirm_assets`, which the shop's
+        // Buy/Fuse stages also use for their own purchase/result dialogs. While
+        // a shop visit is latched the shop FSM owns them (same live 12-14
+        // 22:25:01-05 hijack as the acquire-gift rung above).
+        if (!shop_controller.visitActive()) {
+            for (const auto& rung : gift_rungs) {
+                const Hit hit = probe(frame, rung.id_id, SearchWindow::Clam);
+                if (!hit.found) continue;
+                if (tapsOf(rung.id_id) >= tapBudgetFor(rung.id_id)) continue;
+                noteTapOf(rung.id_id);
+                return tapStep("MIRROR_GIFT", rung.id_id, hit.match.tap_x,
+                               hit.match.tap_y, rung.settle_ms, rung.message);
+            }
         }
 
         // ---- 4: map page --------------------------------------------------

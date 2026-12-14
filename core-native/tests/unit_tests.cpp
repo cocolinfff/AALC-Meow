@@ -4849,6 +4849,72 @@ void testMirrorEgoGiftPopupOverMapBeatsBusRecenter() {
     runner.stop();
 }
 
+/// Live-phone regression (12-14 22:25:01-05): `MIRROR_SHOP_BUY` tapped a shelf
+/// gift (`buy_pending = true`), then the earlier `MIRROR_ACQUIRE_GIFT` rung
+/// dismissed the shared `ego_gift_get_confirm_assets` purchase plate. The shop
+/// then waited three ticks for a dialog that no longer existed. While a shop
+/// visit is latched the acquire-gift rung must yield to the shop FSM.
+void testAcquireGiftYieldsToShopPurchaseDialog() {
+    const std::string bundle = findAssetBundleDir();
+    if (bundle.empty()) {
+        std::printf("  (skip) generated build-assets bundle not found\n");
+        return;
+    }
+
+    AnchorEngine engine(bundle);
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+
+    aalc::TaskConfig config;
+    aalc::MirrorTeamConfig team;
+    team.archetype = 0;  // burn
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = true;
+    team.shop_fuse = false;
+    team.shop_enhance = false;
+    team.shop_strategy = 1;
+    config.mirror_teams = {team};
+    CHECK(runner.start("mirror_dungeon", config));
+
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    // 1) Shop shelf: a must-purchase gift is tapped, latching `buy_pending`.
+    const ScriptedAnchors::Screen shelf = {
+        {"mirror/shop/shop_coins_assets", {551, 137, 0.95f}},
+        {"mirror/shop/must_purchase/carmilla", {400, 300, 0.93f}},
+    };
+    aalc::TaskStep decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{shelf, {}, "tap", "", 0});
+    CHECK_EQ(decision.state, std::string("MIRROR_SHOP_BUY"));
+    CHECK_EQ(decision.anchor,
+             std::string("mirror/shop/must_purchase/carmilla"));
+    CHECK(decision.tapped);
+
+    // 2) The shared confirm plate appears. The shop's Buy stage must own it
+    //    (the acquire-gift rung may not run while the visit is active).
+    const ScriptedAnchors::Screen purchase_confirm = {
+        {"mirror/shop/shop_coins_assets", {551, 137, 0.95f}},
+        {"mirror/road_in_mir/ego_gift_get_confirm_assets", {602, 531, 0.93f}},
+    };
+    decision = feedScreen(script, runner, now_ms, frame,
+                          ScriptStep{purchase_confirm, {}, "", "", 0});
+    CHECK(decision.state.rfind("MIRROR_SHOP", 0) == 0);
+    CHECK_EQ(decision.state, std::string("MIRROR_SHOP_BUY"));
+    CHECK_EQ(decision.anchor,
+             std::string("mirror/road_in_mir/ego_gift_get_confirm_assets"));
+    CHECK(tappedAny(bridge, 602, 531));
+    runner.stop();
+}
+
 /// 5) Event check: the red low/very-low badges are blacked out first, so the
 /// highest success badge (`very_high` > `high` > `normal`) drives the tap.
 void testMirrorEventCheckRedBlackout() {
@@ -6068,6 +6134,8 @@ int main() {
         {"mirror_reward_card_and_acquire_gift", testMirrorRewardCardAndAcquireGift},
         {"mirror_ego_gift_popup_over_map_beats_bus_recenter",
          testMirrorEgoGiftPopupOverMapBeatsBusRecenter},
+        {"mirror_acquire_gift_yields_to_shop_purchase",
+         testAcquireGiftYieldsToShopPurchaseDialog},
         {"mirror_event_check_red_blackout", testMirrorEventCheckRedBlackout},
         {"mirror_event_not_hijacked_by_acquire_gift",
          testMirrorEventNotHijackedByAcquireGift},

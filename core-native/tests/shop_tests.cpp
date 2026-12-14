@@ -165,6 +165,9 @@ constexpr const char* kGiftsListBlock = "mirror/shop/gifts_list_block";
 /// In-panel (Fusion / Enhance) archetype gift icon: 20x21, not the 14x18
 /// `shop_<archetype>` shelf badge.
 constexpr const char* kEnhanceGiftBleed = "mirror/shop/enhance_gifts/bleed";
+/// 20x21 in-panel discardable archetype icon that cross-matched Burn gifts on
+/// the live phone (12-14 22:25:14-24).
+constexpr const char* kEnhancePierce = "mirror/shop/enhance_gifts/pierce";
 constexpr const char* kShopBurn = "mirror/shop/enhance_gifts/shop_burn";
 /// Post-fuse preview dialog ✓ — upstream `enhance_and_fuse_and_sell_confirm_assets`
 /// (`in_shop.py:653-656`, `770-773`). Deliberately a *different* anchor from the
@@ -1132,8 +1135,8 @@ void testFuseMissingButtonBounded() {
     script.setScreen({{kShopCoins, {551, 137, 0.95f}},
                       {kFuseConfirm, {750, 582, 0.95f}}});
     script.setMulti({{abandoned,
-                      {{300, 300, 0.95f}, {500, 300, 0.95f},
-                       {700, 300, 0.95f}}}});
+                      {{900, 300, 0.95f}, {1000, 300, 0.95f},
+                       {1100, 300, 0.95f}}}});
     for (int pick = 0; pick < 3; ++pick) {
         action = controller.step(flatFrame(), team, 1, engine, &script,
                                  nullptr);
@@ -1209,9 +1212,9 @@ void testFuseBoundedPass() {
 
         // Three distinct discardable gifts (multi-target positions).
         script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
-        script.setMulti({{gifts[0], {{300, 300, 0.95f}}},
-                         {gifts[1], {{500, 300, 0.95f}}},
-                         {gifts[2], {{700, 300, 0.95f}}}});
+        script.setMulti({{gifts[0], {{900, 300, 0.95f}}},
+                         {gifts[1], {{1000, 300, 0.95f}}},
+                         {gifts[2], {{1100, 300, 0.95f}}}});
         for (int pick = 0; pick < 3; ++pick) {
             action = step();
             CHECK_STR(action.action, "tap");
@@ -1307,7 +1310,7 @@ void testFuseKeywordGatedBeforeConfirm() {
 
     // Picker closed: gift selection starts, and the keyword is not re-tapped.
     script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
-    script.setMulti({{gift, {{400, 300, 0.95f}}}});
+    script.setMulti({{gift, {{900, 300, 0.95f}}}});
     action = step();
     CHECK_STR(action.state, "MIRROR_SHOP_FUSE");
     CHECK_STR(action.action, "tap");
@@ -1356,12 +1359,12 @@ void testFusePicksSameGiftThreeTimes() {
     action = step();
     CHECK_STR(action.anchor, kFuseConfirm);
 
-    // Same id at three positions (row-major order 300 -> 500 -> 700).
+    // Same id at three positions (row-major order 900 -> 1000 -> 1100).
     script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
     script.setMulti({{gift,
-                      {{700, 300, 0.95f}, {300, 300, 0.95f},
-                       {500, 300, 0.95f}}}});
-    const int expected_x[3] = {300, 500, 700};
+                      {{1100, 300, 0.95f}, {900, 300, 0.95f},
+                       {1000, 300, 0.95f}}}});
+    const int expected_x[3] = {900, 1000, 1100};
     for (int pick = 0; pick < 3; ++pick) {
         action = step();
         CHECK_STR(action.anchor, gift);
@@ -1421,7 +1424,7 @@ void testFuseTooFewGiftsExits() {
     // Only two gifts exist; the panel anchor stays visible while dismissing.
     script.setScreen({{kShopCoins, {551, 137, 0.95f}},
                       {kFuseConfirm, {750, 582, 0.95f}}});
-    script.setMulti({{gift, {{300, 300, 0.95f}, {500, 300, 0.95f}}}});
+    script.setMulti({{gift, {{900, 300, 0.95f}, {1000, 300, 0.95f}}}});
     for (int pick = 0; pick < 2; ++pick) {
         action = step();
         CHECK_STR(action.anchor, gift);
@@ -1491,7 +1494,7 @@ void testFuseExitNeverTapsConfirmCheckmark() {
     script.setScreen({{kShopCoins, {551, 137, 0.95f}},
                       {kPostFuseConfirm, {765, 584, 0.95f}},
                       {kReturn, {1132, 644, 0.95f}}});
-    script.setMulti({{gift, {{400, 300, 0.95f}}}});
+    script.setMulti({{gift, {{900, 300, 0.95f}}}});
     action = step();
     CHECK_STR(action.anchor, gift);
 
@@ -1561,8 +1564,8 @@ void testFusePicksDiscardArchetypeGifts() {
         script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
         script.setMulti(
             {{"mirror/shop/enhance_gifts/burn",
-              {{300, 300, 0.95f}, {500, 300, 0.95f}, {700, 300, 0.95f}}}});
-        const int expected_x[3] = {300, 500, 700};
+              {{900, 300, 0.95f}, {1000, 300, 0.95f}, {1100, 300, 0.95f}}}});
+        const int expected_x[3] = {900, 1000, 1100};
         for (int pick = 0; pick < 3; ++pick) {
             const ShopAction action =
                 controller.step(flatFrame(), team, 1, engine, &script,
@@ -1588,7 +1591,7 @@ void testFusePicksDiscardArchetypeGifts() {
         script.setScreen({{kShopCoins, {551, 137, 0.95f}},
                           {kLeave, {1132, 647, 0.95f}}});
         script.setMulti({{kEnhanceGiftBleed,
-                          {{300, 300, 0.95f}, {500, 300, 0.95f}}}});
+                          {{900, 300, 0.95f}, {1000, 300, 0.95f}}}});
         int own_gift_taps = 0;
         bool reached_leave = false;
         for (int tick = 0; tick < 32; ++tick) {
@@ -1604,6 +1607,248 @@ void testFusePicksDiscardArchetypeGifts() {
         CHECK_EQ(own_gift_taps, 0);
         CHECK(reached_leave);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fusion: strict right-side ROI, own-archetype protection, 2+ picks gate
+// ---------------------------------------------------------------------------
+
+MirrorTeamConfig fuseTestTeam(int archetype, std::vector<int> discard) {
+    MirrorTeamConfig team;
+    team.archetype = archetype;
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+    team.keep_archetype_gifts = true;
+    team.discard_gift_archetypes = std::move(discard);
+    return team;
+}
+
+/// Walk shelf -> fusion tab -> keyword -> ✓ into the gift-picking phase.
+void enterFusionPanel(MirrorShopController& controller, MirrorTeamConfig& team,
+                      AnchorEngine& engine, ScriptedAnchors& script) {
+    const std::string keyword =
+        "mirror/shop/keyword/keyword_" +
+        std::string(MirrorTeamConfig::archetypeName(team.archetype));
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}}});
+    script.setMulti({});
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kFuseGift);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseToSelect, {367, 330, 0.95f}},
+                      {keyword, {300, 320, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, keyword);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kFuseConfirm);
+}
+
+/// Live bug #2: `enhance_gifts/<discardable>` cross-matched the left fusion
+/// altar (`[536, 387]`) and out-of-list tiles. Only hits inside the right-hand
+/// inventory may be tapped or counted toward `fuse_picks`.
+void testFuseRejectsLeftAltarAndOutOfRoi() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    // Two in-panel controls are visible while the bogus matches exist.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseNinety, {454, 466, 0.97f}},
+                      {kFuseEgoGift, {637, 106, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti(
+        {{kEnhancePierce,
+          {{536, 387, 0.99f},  // left fusion altar (live bogus pick)
+           {300, 300, 0.99f},  // outside the right-hand list
+           {1000, 300, 0.99f}}}});
+
+    const ShopAction first =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(first.anchor, kEnhancePierce);
+    CHECK_STR(first.action, "tap");
+    CHECK_EQ(first.x, 1000);
+    CHECK_EQ(first.y, 300);
+
+    int fuse_taps = 0;
+    bool tapped_altar = false;
+    bool tapped_outside = false;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 24; ++tick) {
+        const ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        if (action.anchor == kFuseEgoGift && action.action == "tap") ++fuse_taps;
+        if (action.action == "tap" && action.x == 536 && action.y == 387) {
+            tapped_altar = true;
+        }
+        if (action.action == "tap" && action.x == 300 && action.y == 300) {
+            tapped_outside = true;
+        }
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK(!tapped_altar);
+    CHECK(!tapped_outside);
+    CHECK_EQ(fuse_taps, 0);  // only one genuine pick -> never Fuse
+    CHECK(reached_leave);
+}
+
+/// Live bug #1: `fuse_90%_assets` is painted on the panel before enough gifts
+/// are truly selected. With zero or a single genuine pick the Fuse button must
+/// never be pressed, even when it and the 90 % plate are visible.
+void testFuseNeverPressesBelowTwoPicks() {
+    constexpr const char* kBurnGift = "mirror/shop/enhance_gifts/burn";
+
+    for (int gifts = 0; gifts <= 1; ++gifts) {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        controller.loadRules(
+            "C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+        ScriptedAnchors script;
+        MirrorTeamConfig team = fuseTestTeam(1, {0});  // bleed team, discard burn
+
+        enterFusionPanel(controller, team, engine, script);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseNinety, {454, 466, 0.97f}},
+                          {kFuseEgoGift, {637, 106, 0.95f}},
+                          {kReturn, {1132, 644, 0.95f}}});
+        // One eligible tile for the 1-pick case, none for the 0-pick case.
+        script.setMulti({{kBurnGift, {{1000, 300, 0.97f}}}});
+        if (gifts == 0) script.setMulti({});
+
+        int picks = 0;
+        int fuse_taps = 0;
+        bool reached_leave = false;
+        for (int tick = 0; tick < 28; ++tick) {
+            const ShopAction action =
+                controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+            if (action.anchor == kBurnGift && action.action == "tap") {
+                ++picks;
+            }
+            if (action.anchor == kFuseEgoGift && action.action == "tap") {
+                ++fuse_taps;
+            }
+            if (action.state == "MIRROR_SHOP_LEAVE") {
+                reached_leave = true;
+                break;
+            }
+            // Only the requested number of genuine gifts exists: after the
+            // first tap the tile is spent.
+            if (gifts == 1 && picks >= 1) script.setMulti({});
+        }
+        CHECK_EQ(picks, gifts);
+        CHECK_EQ(fuse_taps, 0);
+        CHECK(reached_leave);
+    }
+}
+
+/// Own-archetype gifts and their `fusion_result` formulas are never generic
+/// fusion fodder, even when a discardable template cross-matches their tile.
+void testFuseProtectsOwnArchetypeAndFormulaTiles() {
+    constexpr const char* kBurnOwn = "mirror/shop/enhance_gifts/burn";
+    constexpr const char* kBurnFormula = "mirror/shop/fusion_result/burn_1";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(0, {8});  // burn team, discard pierce
+
+    enterFusionPanel(controller, team, engine, script);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    // pierce cross-matches three tiles; two of them are really a Burn gift and
+    // a Burn formula result.
+    script.setMulti({{kEnhancePierce,
+                      {{900, 300, 0.90f}, {1000, 300, 0.90f},
+                       {1100, 300, 0.90f}}},
+                     {kBurnOwn, {{1000, 300, 0.95f}}},
+                     {kBurnFormula, {{1100, 300, 0.95f}}}});
+
+    const ShopAction first =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(first.anchor, kEnhancePierce);
+    CHECK_EQ(first.x, 900);
+
+    int own_taps = 0;
+    int formula_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 24; ++tick) {
+        const ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        if (action.anchor == kBurnOwn && action.action == "tap") ++own_taps;
+        if (action.anchor == kBurnFormula && action.action == "tap") {
+            ++formula_taps;
+        }
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK_EQ(own_taps, 0);
+    CHECK_EQ(formula_taps, 0);
+    CHECK(reached_leave);
+}
+
+/// Two genuine picks + a visible 90 % plate are enough (the game's minimum),
+/// but three picks keep taking priority while another fresh tile exists.
+void testFuseTwoGenuinePicksWithNinetyPressesFuse() {
+    constexpr const char* kBurnGift = "mirror/shop/enhance_gifts/burn";
+
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+    MirrorTeamConfig team = fuseTestTeam(1, {0});  // bleed team, discard burn
+
+    enterFusionPanel(controller, team, engine, script);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseNinety, {454, 466, 0.97f}},
+                      {kFuseEgoGift, {637, 106, 0.95f}}});
+    script.setMulti({{kBurnGift,
+                      {{900, 300, 0.97f}, {1000, 300, 0.97f}}}});
+
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kBurnGift);
+    CHECK_EQ(action.x, 900);
+
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kBurnGift);
+    CHECK_EQ(action.x, 1000);
+
+    // No third tile: the 90 % plate (2 picks) unlocks the Fuse button.
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kFuseEgoGift);
+    CHECK_STR(action.action, "tap");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPostFuseConfirm, {740, 584, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kPostFuseConfirm);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kEgoConfirm, {602, 531, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kEgoConfirm);
 }
 
 // ---------------------------------------------------------------------------
@@ -1973,6 +2218,10 @@ int main() {
     testFuseTooFewGiftsExits();
     testFuseExitNeverTapsConfirmCheckmark();
     testFusePicksDiscardArchetypeGifts();
+    testFuseRejectsLeftAltarAndOutOfRoi();
+    testFuseNeverPressesBelowTwoPicks();
+    testFuseProtectsOwnArchetypeAndFormulaTiles();
+    testFuseTwoGenuinePicksWithNinetyPressesFuse();
     testSkillReplaceThreeCoins();
     testSkillReplaceOffsetAndModeSequence();
     testSkillReplaceSuperShopSlots();

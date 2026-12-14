@@ -118,6 +118,26 @@ constexpr int kMaxShelfBuyFailures = 2;
 /// then blank corner). Matches the old 3-tap dismissal budget.
 constexpr int kFuseExitMaxTaps = 3;
 
+/// The fusion panel's gift inventory is the right-hand column. Everything left
+/// of this fraction is the fusion altar (the two/three selected-gift slots and
+/// the result preview): a tap there deselects/misclicks instead of selecting a
+/// new gift. Live phone 12-14 22:25:16 tapped `enhance_gifts/pierce` at
+/// `[536, 387]` — the altar, not the list — and the FSM counted it as a third
+/// pick. These fractions are of the 1280x720 match frame.
+constexpr double kFusionListLeftFrac = 0.51;   ///< 653 px at 720p (keeps col 1 ~709, excludes altar <=580)
+constexpr double kFusionListRightFrac = 0.99;  ///< 1267 px
+constexpr double kFusionListTopFrac = 0.18;    ///< 130 px (below the Fuse button)
+constexpr double kFusionListBottomFrac = 0.97; ///< 698 px
+
+/// The game fuses from two gifts upward, but upstream `fuse_useless_gifts`
+/// only ever selects three (`in_shop.py:592-607`: `len(my_list) <= 2` returns).
+/// Never press `fuse_ego_gift_assets` with fewer than two *genuinely* selected
+/// gifts — live phone burned a cycle with 0-1 real selections because altar /
+/// duplicate / own-archetype tiles were counted.
+constexpr int kMinFusePicks = 2;
+/// Upstream's normal-fusion target (`for sequence in range(3)`).
+constexpr int kUpstreamFusePicks = 3;
+
 enum class Stage {
     SkillReplace = 0,
     Heal,
@@ -554,14 +574,16 @@ struct MirrorShopController::Impl {
     }
 
     std::vector<AnchorMatch> findAll(const std::string& id,
-                                     float min_score = 0.0f) {
+                                     float min_score = 0.0f,
+                                     float threshold_override = 0.0f) {
         std::vector<AnchorMatch> hits;
         if (source != nullptr) {
             hits = source->matchAll(id);
         } else {
             std::string error;
-            hits = anchors->matchMultiTargets(frame, id, locales, 0.0f, 40,
-                                              nullptr, &error);
+            hits = anchors->matchMultiTargets(frame, id, locales,
+                                              threshold_override, 40, nullptr,
+                                              &error);
         }
         if (min_score <= 0.0f) return hits;
         hits.erase(std::remove_if(hits.begin(), hits.end(),
@@ -570,6 +592,55 @@ struct MirrorShopController::Impl {
                                   }),
                    hits.end());
         return hits;
+    }
+
+    /// True when a tap point belongs to the fusion panel's right-hand gift
+    /// inventory. The left half of the panel is the fusion altar: a match there
+    /// (a selected gift's icon is drawn again in the altar) must never be
+    /// counted as a new pick. Base 1280x720 coordinates.
+    bool inFusionGiftList(int x, int y) const {
+        const int fw = frame.width > 0 ? frame.width : 1280;
+        const int fh = frame.height > 0 ? frame.height : 720;
+        const int left = static_cast<int>(std::lround(kFusionListLeftFrac * fw));
+        const int right = static_cast<int>(std::lround(kFusionListRightFrac * fw));
+        const int top = static_cast<int>(std::lround(kFusionListTopFrac * fh));
+        const int bottom = static_cast<int>(std::lround(kFusionListBottomFrac * fh));
+        return x >= left && x <= right && y >= top && y <= bottom;
+    }
+
+    /// Tiles that must never be offered to *generic* fusion:
+    ///   * the team's own archetype icon (`enhance_gifts/<archetype>`), which
+    ///     is upstream's `aggressive_save_systems` / `keep_archetype_gifts`
+    ///     protection;
+    ///   * every `fusion_result` gift of the active archetype — upstream only
+    ///     feeds those to `fuse_system_gifts`, never to `fuse_useless_gifts`.
+    ///
+    /// Returned as position marks so a candidate whose tile merely *cross-
+    /// matched* a discardable 20x21 archetype icon (the live `pierce`/`blunt`
+    /// hits that were really Burn gifts) is rejected when the own-archetype icon
+    /// matches the same tile.
+    std::vector<Mark> protectedFusionTiles(int archetype) {
+        std::vector<Mark> out;
+        // Own-archetype gifts are never generic-fusion fodder: upstream
+        // `Shop.__init__` keeps `self.system` out of `shop_sell_list` in every
+        // strategy, and the live cross-match would otherwise burn Burn gifts as
+        // fake `pierce`/`blunt` picks. This protection is unconditional — the
+        // `keep_archetype_gifts` flag only governs *selling*.
+        if (team != nullptr) {
+            const std::string own = enhanceGiftId();
+            // Probe slightly below 0.80 so own-archetype tiles are protected
+            // even when a discardable icon cross-matches slightly higher.
+            for (const AnchorMatch& m : findAll(own, 0.74f, 0.74f)) {
+                out.push_back(Mark{own, tapX(m), tapY(m), 1});
+            }
+        }
+        for (const std::string& path : rules.fusion_result) {
+            if (!fusionResultMatches(path, archetype)) continue;
+            for (const AnchorMatch& m : findAll(path, 0.80f)) {
+                out.push_back(Mark{path, tapX(m), tapY(m), 1});
+            }
+        }
+        return out;
     }
 
     bool shopVisible() {
@@ -1365,11 +1436,21 @@ struct MirrorShopController::Impl {
     /// it matches the shelf's vertical dividers, not a gift row.
     std::optional<ShopAction> fusePickAction() {
         const int archetype = team != nullptr ? team->archetype : 0;
+        // Computed once per frame: own-archetype / formula-result tiles that a
+        // discardable template may have cross-matched (grayscale 20x21 icons at
+        // 0.80 easily match across archetypes).
+        const std::vector<Mark> protected_tiles = protectedFusionTiles(archetype);
 
-        const auto pickFrom = [this](const std::string& id,
-                                     std::string message)
+        // Tile pitch is ~95 px at 720p; a 72x74 `fusion_result` center sits
+        // ~35 px from its 20x21 corner badge, so protect within half a tile
+        // (52 px at 720p) without touching adjacent tiles.
+        const int protect_radius = scaledUpstream(104, frame.height);
+
+        const auto pickFrom = [this, &protected_tiles, protect_radius](
+                                  const std::string& id, std::string message,
+                                  float min_score)
             -> std::optional<ShopAction> {
-            std::vector<AnchorMatch> hits = findAll(id, 0.80f);
+            std::vector<AnchorMatch> hits = findAll(id, min_score);
             // Upstream `processing_coordinates` sorts top-to-bottom, then
             // left-to-right (a 40 px row bucket at 720p) and de-duplicates
             // positions across categories.
@@ -1381,11 +1462,19 @@ struct MirrorShopController::Impl {
                           return tapX(a) < tapX(b);
                       });
             for (const AnchorMatch& gift : hits) {
-                if (nearAnyMark(fuse_marks, tapX(gift), tapY(gift))) continue;
-                noteMark(fuse_marks, id, tapX(gift), tapY(gift));
+                const int gx = tapX(gift);
+                const int gy = tapY(gift);
+                // Right-hand inventory only: never the left fusion altar.
+                if (!inFusionGiftList(gx, gy)) continue;
+                if (nearAnyMark(fuse_marks, gx, gy)) continue;
+                // Never generic-fuse a tile where the active archetype's icon
+                // (or one of its formula results) matches.
+                if (nearAnyMark(protected_tiles, gx, gy, protect_radius)) {
+                    continue;
+                }
+                noteMark(fuse_marks, id, gx, gy);
                 ++fuse_picks;
-                return tap(kStateFuse, id, tapX(gift), tapY(gift),
-                           std::move(message));
+                return tap(kStateFuse, id, gx, gy, std::move(message));
             }
             return std::nullopt;
         };
@@ -1398,37 +1487,35 @@ struct MirrorShopController::Impl {
         // live run only saw one selectable gift while the player owned several.
         for (const std::string& id : rules.must_be_abandoned) {
             if (auto action =
-                    pickFrom(id, "pick a discardable gift for fusion")) {
+                    pickFrom(id, "pick a discardable gift for fusion", 0.80f)) {
                 return action;
             }
         }
         if (team != nullptr) {
             for (int discard : team->discard_gift_archetypes) {
                 if (discard < 0 || discard >= 10) continue;
-                // Upstream never puts the team's own system in `shop_sell_list`.
-                // Even a malformed config must not burn the team's gifts while
-                // `keep_archetype_gifts` is on, except in aggressive mode.
-                if (discard == archetype && team->keep_archetype_gifts &&
-                    team->shop_strategy != 2) {
-                    continue;
-                }
+                // Upstream `Shop.__init__` (`in_shop.py:21-26`) never puts the
+                // team's own system in `shop_sell_list`, in *any* mode. Feeding
+                // own-archetype gifts to generic fusion burns the team's build
+                // (live bug #2). `must_be_abandoned` above stays mode-agnostic.
+                if (discard == archetype) continue;
                 const std::string id =
                     "mirror/shop/enhance_gifts/" +
                     std::string(MirrorTeamConfig::archetypeName(discard));
+                // Require 0.85 for 20x21 grayscale archetype badges to avoid
+                // cross-matching own-archetype icons.
                 if (auto action = pickFrom(
-                        id, "pick a discardable archetype gift for fusion")) {
+                        id, "pick a discardable archetype gift for fusion",
+                        0.85f)) {
                     return action;
                 }
             }
         }
-        // System fusion (`in_shop.py:683-745`): formula gifts of the active
-        // archetype, picked after the useless ones were already consumed.
-        for (const std::string& path : rules.fusion_result) {
-            if (!fusionResultMatches(path, archetype)) continue;
-            if (auto action = pickFrom(path, "pick a formula gift for fusion")) {
-                return action;
-            }
-        }
+        // `rules.fusion_result` is deliberately NOT tapped here: upstream only
+        // uses those 72x74 crafted-result icons in `fuse_system_gifts`
+        // (`in_shop.py:683-745`), never as generic `fuse_useless_gifts` fodder.
+        // Feeding them to generic fusion can consume the team's own completed
+        // formula gifts (live bug #2).
         return std::nullopt;
     }
 
@@ -1578,26 +1665,42 @@ struct MirrorShopController::Impl {
                                    tapY(ego_confirm), "confirm the fused gift");
                     }
                     AnchorMatch ninety;
-                    if (find(kFuseNinety, &ninety)) {
+                    const bool ninety_visible = find(kFuseNinety, &ninety);
+                    // Upstream's normal path selects three gifts first.
+                    if (ninety_visible && fuse_picks >= kUpstreamFusePicks) {
                         fuse_phase = FusePhase::PressFuse;
                         fuse_wait = 0;
                         continue;
                     }
-                    if (fuse_picks < 3) {
+                    if (fuse_picks < kUpstreamFusePicks) {
                         if (auto action = fusePickAction()) {
                             fuse_wait = 0;
                             return *action;
                         }
+                        // No more selectable tile is visible. A visible 90 %
+                        // plate is only trusted once at least two *genuine*
+                        // gifts are selected (the game fuses from two up), so
+                        // never press Fuse with 0-1 real picks (live bug #1).
+                        if (ninety_visible && fuse_picks >= kMinFusePicks) {
+                            fuse_phase = FusePhase::PressFuse;
+                            fuse_wait = 0;
+                            continue;
+                        }
                         // Upstream (`in_shop.py:669-675`) drags the gift list
                         // down once to reveal more tiles before it concludes
-                        // that fewer than three gifts are selectable. Positions
-                        // shift with the drag, so drop the tap history.
-                        if (!fuse_scrolled) {
+                        // that fewer than three gifts are selectable. Only
+                        // scroll *before* the first pick: after a selection the
+                        // tiles shift and re-tapping a still-visible selected
+                        // gift would deselect it in-game (live bug).
+                        if (!fuse_scrolled && fuse_picks == 0) {
                             AnchorMatch block;
                             if (find(kGiftsListBlock, &block)) {
                                 fuse_scrolled = true;
                                 fuse_wait = 0;
-                                fuse_marks.clear();
+                                // Drag the scrollbar handle DOWN (`y -> y+dy`),
+                                // exactly like upstream `mouse_drag(..., dy=500)`
+                                // at `in_shop.py:674`; the list scrolls toward
+                                // its lower rows.
                                 return swipe(
                                     kStateFuse, kGiftsListBlock, tapX(block),
                                     tapY(block), tapX(block),
@@ -1609,6 +1712,8 @@ struct MirrorShopController::Impl {
                         }
                         // Upstream `fuse_useless_gifts` returns when fewer than
                         // three gifts can be selected (`len(my_list) <= 2`).
+                        // Never press Fuse below upstream's minimum: exit the
+                        // panel cleanly instead (bug #1).
                         if (++fuse_wait > 2) {
                             completeFuseCycle(false);
                             continue;
@@ -1621,6 +1726,16 @@ struct MirrorShopController::Impl {
                     continue;
                 }
                 case FusePhase::PressFuse: {
+                    // Hard safety gate: the Fuse button may only be pressed
+                    // after at least two genuinely selected gifts (the game's
+                    // own minimum). With 0-1 picks the panel is left without
+                    // pressing anything.
+                    if (fuse_picks < kMinFusePicks) {
+                        fuse_phase = FusePhase::ExitPanel;
+                        fuse_exit_taps = 0;
+                        fuse_wait = 0;
+                        continue;
+                    }
                     AnchorMatch fuse_button;
                     if (find(kFuseEgoGift, &fuse_button)) {
                         fuse_phase = FusePhase::ConfirmFuse;
