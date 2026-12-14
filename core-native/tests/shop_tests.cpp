@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "aalc/aalc_anchor_engine.hpp"
@@ -160,6 +161,11 @@ constexpr const char* kFuseConfirm = "mirror/shop/fuse_gift_confirm_assets";
 constexpr const char* kFuseNinety = "mirror/shop/fuse_90%_assets";
 constexpr const char* kFuseEgoGift = "mirror/shop/fuse_ego_gift_assets";
 constexpr const char* kFuseLabel = "mirror/shop/fuse_label";
+constexpr const char* kGiftsListBlock = "mirror/shop/gifts_list_block";
+/// In-panel (Fusion / Enhance) archetype gift icon: 20x21, not the 14x18
+/// `shop_<archetype>` shelf badge.
+constexpr const char* kEnhanceGiftBleed = "mirror/shop/enhance_gifts/bleed";
+constexpr const char* kShopBurn = "mirror/shop/enhance_gifts/shop_burn";
 /// Post-fuse preview dialog ✓ — upstream `enhance_and_fuse_and_sell_confirm_assets`
 /// (`in_shop.py:653-656`, `770-773`). Deliberately a *different* anchor from the
 /// keyword picker's `fuse_gift_confirm_assets`.
@@ -547,6 +553,121 @@ void testBuyRefreshSkippedWhenPoor() {
     const ShopAction action =
         controller.step(flatFrame(), team, 1, engine, &script, nullptr);
     CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+/// Live bug: `stepBuy` tapped shelf gift after shelf gift although none were
+/// affordable (no `purchase_assets` ever appeared, the "Insufficient Cost"
+/// popup was dismissed by the ego-confirm ✓, then another tile was tried).
+///
+/// A readable Cost below the gift floor must end buying immediately, and a
+/// shelf tile whose tap never opens the purchase dialog must be remembered so
+/// it is never re-tapped; two such failures end the shelf walk.
+void testBuySkipsUnaffordableGiftsAndDoesNotLoop() {
+    // ---- (a) cost 120 < 150: no shelf tap at all, no paid refresh.
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+        ScriptedOcr ocr;
+
+        MirrorTeamConfig team;
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+        team.shop_buy = true;
+        team.max_keyword_refresh = 3;
+        team.max_normal_refresh = 3;
+
+        controller.setOcrSource(&ocr);
+        ocr.values["mirror/shop/my_money_bbox"] = ScriptedOcr::money(120);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kBuyMust, {400, 300, 0.90f}},
+                          {"mirror/shop/refresh_keyword_assets", {1100, 121, 0.95f}},
+                          {"mirror/shop/refresh_assets", {956, 121, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+
+        ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.action, "wait");
+        CHECK(action.anchor != kBuyMust);
+        CHECK_EQ(controller.lastShopCost(), 120);
+
+        // The next tick advances to Leave: no buy, no refresh.
+        bool reached_leave = false;
+        for (int tick = 0; tick < 4; ++tick) {
+            action = controller.step(flatFrame(), team, 1, engine, &script,
+                                     nullptr);
+            CHECK(action.anchor != kBuyMust);
+            CHECK(action.anchor != "mirror/shop/refresh_assets");
+            CHECK(action.anchor != "mirror/shop/refresh_keyword_assets");
+            if (action.state == "MIRROR_SHOP_LEAVE") {
+                CHECK_STR(action.anchor, kLeave);
+                reached_leave = true;
+                break;
+            }
+        }
+        CHECK(reached_leave);
+    }
+
+    // ---- (b) cost 160 (>= floor, < refresh): two failed shelf taps, each
+    // tile tried once, then Buy latches and Leave takes over.
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        ScriptedAnchors script;
+        ScriptedOcr ocr;
+
+        MirrorTeamConfig team;
+        team.archetype = 0;  // burn (kShopBurn)
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_fuse = false;
+        team.shop_enhance = false;
+        team.shop_buy = true;
+        team.max_keyword_refresh = 3;
+        team.max_normal_refresh = 3;
+
+        controller.setOcrSource(&ocr);
+        ocr.values["mirror/shop/my_money_bbox"] = ScriptedOcr::money(160);
+
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {"mirror/shop/refresh_keyword_assets", {1100, 121, 0.95f}},
+                          {"mirror/shop/refresh_assets", {956, 121, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        // Two burn shelf badges at distinct tiles. No `purchase_assets` is
+        // ever scripted, i.e. both buys fail exactly like an unaffordable one.
+        script.setMulti({{kShopBurn,
+                          {{799, 287, 0.95f}, {646, 440, 0.95f}}}});
+
+        std::vector<std::pair<int, int>> gift_taps;
+        bool reached_leave = false;
+        for (int tick = 0; tick < 40; ++tick) {
+            const ShopAction action =
+                controller.step(flatFrame(), team, 1, engine, &script,
+                                nullptr);
+            if (action.anchor == kShopBurn) {
+                CHECK_STR(action.action, "tap");
+                gift_taps.emplace_back(action.x, action.y);
+            }
+            CHECK(action.anchor != "mirror/shop/refresh_assets");
+            CHECK(action.anchor != "mirror/shop/refresh_keyword_assets");
+            if (action.state == "MIRROR_SHOP_LEAVE") {
+                CHECK_STR(action.anchor, kLeave);
+                reached_leave = true;
+                break;
+            }
+        }
+
+        CHECK(reached_leave);
+        CHECK_EQ(controller.lastShopCost(), 160);
+        // Exactly two attempts on two distinct tiles: neither is re-tapped.
+        CHECK_EQ(gift_taps.size(), std::size_t{2});
+        if (gift_taps.size() == 2) {
+            CHECK(gift_taps[0] != gift_taps[1]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,6 +1442,170 @@ void testFuseTooFewGiftsExits() {
     CHECK(reached_leave);
 }
 
+/// Live bug: with fewer than three discardable gifts, ExitPanel tapped the
+/// panel's own greyed-in `enhance_and_fuse_and_sell_confirm_assets` ✓ three
+/// times instead of closing Fusion, so Enhance timed out and Leave looped on a
+/// confirm mark. The panel must be closed with `return_assets` (or the blank
+/// corner) and the greyed ✓ must never be pressed.
+void testFuseExitNeverTapsConfirmCheckmark() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    controller.loadRules("C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.archetype = 1;  // bleed
+    team.shop_heal = false;
+    team.shop_sell = false;
+    team.shop_buy = false;
+    team.shop_enhance = false;
+    team.shop_fuse = true;
+    team.shop_strategy = 1;
+
+    auto step = [&] {
+        return controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    const std::string gift =
+        "mirror/shop/must_be_abandoned/leave0_fragment1";
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseGift, {248, 392, 0.95f}}});
+    script.setMulti({});
+    ShopAction action = step();
+    CHECK_STR(action.anchor, kFuseGift);
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseToSelect, {367, 330, 0.95f}},
+                      {"mirror/shop/keyword/keyword_bleed", {300, 320, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, "mirror/shop/keyword/keyword_bleed");
+
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kFuseConfirm, {750, 582, 0.95f}}});
+    action = step();
+    CHECK_STR(action.anchor, kFuseConfirm);
+
+    // Only one selectable gift. The fusion panel keeps the greyed ✓ and the
+    // bottom-right return button on screen.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kPostFuseConfirm, {765, 584, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    script.setMulti({{gift, {{400, 300, 0.95f}}}});
+    action = step();
+    CHECK_STR(action.anchor, gift);
+
+    int confirm_taps = 0;
+    int return_taps = 0;
+    bool reached_leave = false;
+    for (int tick = 0; tick < 32; ++tick) {
+        action = step();
+        if (action.anchor == kPostFuseConfirm) ++confirm_taps;
+        if (action.anchor == kReturn) ++return_taps;
+        if (action.state == "MIRROR_SHOP_LEAVE") {
+            reached_leave = true;
+            break;
+        }
+    }
+    CHECK_EQ(confirm_taps, 0);  // never the greyed panel ✓
+    CHECK(return_taps >= 1);    // closed via the shop return button
+    CHECK(reached_leave);
+}
+
+/// Live bug: only one fusion gift was found although the player owned several
+/// discardable archetype gifts. `fuse_useless_gifts` also scans
+/// `shop_sell_list` via the in-panel `enhance_gifts/<system>` icons; and the
+/// team's own archetype must stay protected while `keep_archetype_gifts` is on.
+void testFusePicksDiscardArchetypeGifts() {
+    const auto enterPanel = [](MirrorShopController& controller,
+                               MirrorTeamConfig& team, AnchorEngine& engine,
+                               ScriptedAnchors& script) {
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseGift, {248, 392, 0.95f}}});
+        script.setMulti({});
+        (void)controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseToSelect, {367, 330, 0.95f}},
+                          {"mirror/shop/keyword/keyword_bleed",
+                           {300, 320, 0.95f}}});
+        (void)controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kFuseConfirm, {750, 582, 0.95f}}});
+        (void)controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    };
+
+    auto makeTeam = [] {
+        MirrorTeamConfig team;
+        team.archetype = 1;  // bleed
+        team.shop_heal = false;
+        team.shop_sell = false;
+        team.shop_buy = false;
+        team.shop_enhance = false;
+        team.shop_fuse = true;
+        team.shop_strategy = 1;
+        team.keep_archetype_gifts = true;
+        return team;
+    };
+
+    // ---- (a) a discarded archetype (burn) is a valid fusion input.
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        controller.loadRules(
+            "C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+        ScriptedAnchors script;
+        MirrorTeamConfig team = makeTeam();
+        team.discard_gift_archetypes = {0};  // burn
+
+        enterPanel(controller, team, engine, script);
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}}});
+        script.setMulti(
+            {{"mirror/shop/enhance_gifts/burn",
+              {{300, 300, 0.95f}, {500, 300, 0.95f}, {700, 300, 0.95f}}}});
+        const int expected_x[3] = {300, 500, 700};
+        for (int pick = 0; pick < 3; ++pick) {
+            const ShopAction action =
+                controller.step(flatFrame(), team, 1, engine, &script,
+                                nullptr);
+            CHECK_STR(action.anchor, "mirror/shop/enhance_gifts/burn");
+            CHECK_STR(action.action, "tap");
+            CHECK_EQ(action.x, expected_x[pick]);
+        }
+    }
+
+    // ---- (b) the team's own archetype is never burned while it is protected
+    // (keep_archetype_gifts, normal strategy).
+    {
+        AnchorEngine engine;
+        MirrorShopController controller;
+        controller.loadRules(
+            "C:/Users/16049/.t3/projects/aalc-moew/build-assets");
+        ScriptedAnchors script;
+        MirrorTeamConfig team = makeTeam();
+        team.discard_gift_archetypes = {1};  // own bleed, malformed config
+
+        enterPanel(controller, team, engine, script);
+        script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                          {kLeave, {1132, 647, 0.95f}}});
+        script.setMulti({{kEnhanceGiftBleed,
+                          {{300, 300, 0.95f}, {500, 300, 0.95f}}}});
+        int own_gift_taps = 0;
+        bool reached_leave = false;
+        for (int tick = 0; tick < 32; ++tick) {
+            const ShopAction action =
+                controller.step(flatFrame(), team, 1, engine, &script,
+                                nullptr);
+            if (action.anchor == kEnhanceGiftBleed) ++own_gift_taps;
+            if (action.state == "MIRROR_SHOP_LEAVE") {
+                reached_leave = true;
+                break;
+            }
+        }
+        CHECK_EQ(own_gift_taps, 0);
+        CHECK(reached_leave);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Skill replace: 3-coin selection by mode
 // ---------------------------------------------------------------------------
@@ -1514,12 +1799,20 @@ void testLeaveConfirm() {
     MirrorTeamConfig team;
     team.ignore_shop[0] = true;  // force Leave immediately
 
-    // Confirm dialog visible -> confirm it.
+    // The leave button is tapped first. The confirmation ✓ is never accepted
+    // before that, even when it is already on screen.
     script.setScreen({{kShopCoins, {551, 137, 0.95f}},
                       {kLeaveConfirm, {728, 492, 0.95f}},
                       {kLeave, {1132, 647, 0.95f}}});
     ShopAction action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
     CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+    CHECK_STR(action.anchor, kLeave);
+
+    // Now that leave was clicked, the confirmation dialog is confirmed.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeaveConfirm, {728, 492, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
     CHECK_STR(action.anchor, kLeaveConfirm);
 
     // Then the leave button itself.
@@ -1533,6 +1826,46 @@ void testLeaveConfirm() {
     action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
     CHECK_STR(action.action, "wait");
     CHECK_STR(action.state, "MIRROR_SHOP_LEAVE");
+}
+
+/// Live bug: `leave_shop_confirm_assets` is a tiny generic ✓ that also matches
+/// the greyed-in confirm of an open Fusion/Enhance panel. Leave must never
+/// press it before `leave_assets` was actually tapped; while an unknown panel
+/// covers the leave button it closes the panel with `return_assets` instead.
+void testLeaveNeverTapsConfirmBeforeLeaveButton() {
+    AnchorEngine engine;
+    MirrorShopController controller;
+    ScriptedAnchors script;
+
+    MirrorTeamConfig team;
+    team.ignore_shop[0] = true;  // force Leave immediately
+
+    // A sub-panel is open: its ✓ matches `leave_shop_confirm_assets` but the
+    // leave button is not rendered. Only the panel's return button is legal.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeaveConfirm, {728, 492, 0.95f}},
+                      {kReturn, {1132, 644, 0.95f}}});
+    for (int tick = 0; tick < 3; ++tick) {
+        const ShopAction action =
+            controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+        CHECK_STR(action.anchor, kReturn);
+        CHECK(action.anchor != kLeaveConfirm);
+    }
+
+    // The leave button renders: it must be tapped, not the ✓.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeaveConfirm, {728, 492, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    ShopAction action =
+        controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kLeave);
+
+    // Only now is the confirmation dialog allowed to be confirmed.
+    script.setScreen({{kShopCoins, {551, 137, 0.95f}},
+                      {kLeaveConfirm, {728, 492, 0.95f}},
+                      {kLeave, {1132, 647, 0.95f}}});
+    action = controller.step(flatFrame(), team, 1, engine, &script, nullptr);
+    CHECK_STR(action.anchor, kLeaveConfirm);
 }
 
 /// `leave_waits` must be bounded: after 15 stalled frames the visit resets and
@@ -1626,6 +1959,7 @@ int main() {
     testHealCostGate();
     testBuyMustPurchaseAndRefresh();
     testBuyRefreshSkippedWhenPoor();
+    testBuySkipsUnaffordableGiftsAndDoesNotLoop();
     testKeywordRefreshSelectsArchetypeAndVerifies();
     testSellFlow();
     testSellSkippedOutsideStrategyZero();
@@ -1637,10 +1971,13 @@ int main() {
     testFuseKeywordGatedBeforeConfirm();
     testFusePicksSameGiftThreeTimes();
     testFuseTooFewGiftsExits();
+    testFuseExitNeverTapsConfirmCheckmark();
+    testFusePicksDiscardArchetypeGifts();
     testSkillReplaceThreeCoins();
     testSkillReplaceOffsetAndModeSequence();
     testSkillReplaceSuperShopSlots();
     testLeaveConfirm();
+    testLeaveNeverTapsConfirmBeforeLeaveButton();
     testLeaveBoundedExit();
     testStageOrdering();
 

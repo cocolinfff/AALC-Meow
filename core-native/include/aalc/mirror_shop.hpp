@@ -121,6 +121,11 @@ public:
     /// Current stage, e.g. "MIRROR_SHOP_HEAL" (diagnostics/tests).
     [[nodiscard]] std::string stageName() const;
 
+    /// Last readable shop Cost, or -1 when the money plate could not be read.
+    /// Refreshed by every Buy-stage cost gate (`readShopCost()`), so the task
+    /// runner can log the wallet alongside the FSM decision.
+    [[nodiscard]] int lastShopCost() const noexcept;
+
     /**
      * True when a shop modal is on screen: `refresh_keyword_confirm_assets`,
      * the *active* team archetype's `mirror/shop/keyword/keyword_<archetype>`,

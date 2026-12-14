@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "aalc/json_lite.hpp"
+#include "aalc/vision.hpp"
 
 namespace aalc {
 namespace {
@@ -102,6 +103,21 @@ constexpr int kTapWaitMs = 900;
 constexpr int kWaitMs = 700;
 constexpr int kSwipeDurationMs = 600;
 
+/// Below this readable Cost the shop is treated as exhausted: the cheapest
+/// Mirror Shop gift costs more, so buying (and paying for refreshes) would only
+/// bounce off the "Insufficient Cost" popup. Upstream `buy_gifts` always walks
+/// the shelf, but Limbus paints an unaffordable price in red, which
+/// `priceLooksUnaffordable()` detects per tile; this is the coarse floor.
+constexpr int kMinGiftCost = 150;
+
+/// Two failed shelf buys (tap without a `purchase_assets` dialog) mean the rest
+/// of the shelf is unaffordable too: stop tapping tiles for this shelf.
+constexpr int kMaxShelfBuyFailures = 2;
+
+/// Bounded number of attempts to close the fusion panel (return button first,
+/// then blank corner). Matches the old 3-tap dismissal budget.
+constexpr int kFuseExitMaxTaps = 3;
+
 enum class Stage {
     SkillReplace = 0,
     Heal,
@@ -186,6 +202,18 @@ bool overTapped(const std::vector<Mark>& marks, const std::string& id, int x, in
         if (mark.id != id) continue;
         if (std::abs(mark.x - x) <= distance && std::abs(mark.y - y) <= distance) {
             return mark.taps >= limit;
+        }
+    }
+    return false;
+}
+
+/// Position-only match. Upstream `processing_coordinates` de-duplicates a gift
+/// list across categories within 40 px, so a tile matched by both a
+/// `must_be_abandoned` crop and an `enhance_gifts/<system>` icon is tapped once.
+bool nearAnyMark(const std::vector<Mark>& marks, int x, int y, int distance = 24) {
+    for (const Mark& mark : marks) {
+        if (std::abs(mark.x - x) <= distance && std::abs(mark.y - y) <= distance) {
+            return true;
         }
     }
     return false;
@@ -422,6 +450,16 @@ struct MirrorShopController::Impl {
     /// visit ends the FSM never re-opens one (no infinite refresh loop).
     bool keyword_refresh_blocked = false;
     std::vector<Mark> buy_marks;
+    /// Shelf tiles whose tap never produced `purchase_assets` (unaffordable /
+    /// "Insufficient Cost"). Never re-tapped for the current shelf.
+    std::vector<Mark> buy_failed;
+    int shelf_buy_failures = 0;  ///< failed attempts on the current shelf
+    bool buy_last_valid = false; ///< the last candidate tap (for failure marks)
+    std::string buy_last_id;
+    int buy_last_x = 0;
+    int buy_last_y = 0;
+    /// Last readable shop Cost (-1 = unreadable), diagnostics/tests.
+    int last_shop_cost = -1;
 
     // Fuse.
     //
@@ -459,6 +497,9 @@ struct MirrorShopController::Impl {
     int fuse_open_taps = 0;
     int fuse_exit_taps = 0;
     int fuse_wait = 0;
+    /// One downward drag per cycle (`in_shop.py:671-675`) to reveal gifts below
+    /// the fold before giving up with fewer than three selectable tiles.
+    bool fuse_scrolled = false;
     std::vector<Mark> fuse_marks;
 
     // Enhance.
@@ -478,6 +519,10 @@ struct MirrorShopController::Impl {
 
     // Leave.
     int leave_waits = 0;
+    /// True once `leave_assets` was actually tapped. `leave_shop_confirm_assets`
+    /// is a tiny generic checkmark that also matches the greyed-out fusion /
+    /// enhance ✓, so it may only be accepted after the leave button.
+    bool leave_clicked = false;
 
     // ---- matching -------------------------------------------------------
 
@@ -558,31 +603,99 @@ struct MirrorShopController::Impl {
         return false;
     }
 
+    /// Resolves the money OCR ROI from the manifest (`my_money_bbox` /
+    /// `my_money_heal_bbox`, both authored at 1280x720) with the same
+    /// hard-coded fallbacks `anchors.json` carries.
+    bool moneyRoi(const char* bbox_id, int* rx, int* ry, int* rw, int* rh) {
+        int x = 571;
+        int y = 114;
+        int w = 87;
+        int h = 46;
+        if (std::string_view(bbox_id) == kMyMoneyHealBBox) {
+            x = 1116;
+            y = 94;
+            w = 80;
+            h = 44;
+        }
+        const AnchorDef def = anchors->anchorById(bbox_id);
+        if (def.valid()) {
+            x = def.roi.x;
+            y = def.roi.y;
+            w = def.roi.width;
+            h = def.roi.height;
+        }
+        if (w <= 0 || h <= 0) return false;
+        *rx = x;
+        *ry = y;
+        *rw = w;
+        *rh = h;
+        return true;
+    }
+
     int readMoney(const char* bbox_id) {
         if (ocr_source != nullptr) {
             return parseShopCostFromOcr(ocr_source->ocrJson(bbox_id));
         }
         if (ocr == nullptr || !ocr->available()) return -1;
 
-        int rx = 571;
-        int ry = 114;
-        int rw = 87;
-        int rh = 46;
-        if (std::string_view(bbox_id) == kMyMoneyHealBBox) {
-            rx = 1116;
-            ry = 94;
-            rw = 80;
-            rh = 44;
-        }
-        const AnchorDef def = anchors->anchorById(bbox_id);
-        if (def.valid()) {
-            rx = def.roi.x;
-            ry = def.roi.y;
-            rw = def.roi.width;
-            rh = def.roi.height;
-        }
-        if (rw <= 0 || rh <= 0) return -1;
+        int rx = 0;
+        int ry = 0;
+        int rw = 0;
+        int rh = 0;
+        if (!moneyRoi(bbox_id, &rx, &ry, &rw, &rh)) return -1;
         return parseShopCostFromOcr(ocr->runOcr(frame, rx, ry, rw, rh));
+    }
+
+    /// Shop Cost with one upstream-style retry (`_get_cost` retries the crop at
+    /// 2x when the first pass reads nothing). `OcrEngine::runOcr` already CLAHEs
+    /// and 2x-upscales small ROIs, so the fallback widens the plate instead:
+    /// some aspect ratios render the digits a couple of pixels outside the
+    /// authored bbox. The result is cached for diagnostics.
+    int readShopCost() {
+        int cost = readMoney(kMyMoneyBBox);
+        if (cost < 0 && ocr_source == nullptr && ocr != nullptr &&
+            ocr->available()) {
+            int rx = 0;
+            int ry = 0;
+            int rw = 0;
+            int rh = 0;
+            if (moneyRoi(kMyMoneyBBox, &rx, &ry, &rw, &rh)) {
+                constexpr int kPadX = 6;
+                constexpr int kPadY = 4;
+                cost = parseShopCostFromOcr(
+                    ocr->runOcr(frame, rx - kPadX, ry - kPadY,
+                                rw + 2 * kPadX, rh + 2 * kPadY));
+            }
+        }
+        last_shop_cost = cost;
+        return cost;
+    }
+
+    /// Limbus paints an unaffordable gift's Cost label in red right below the
+    /// tile. Mirrors upstream's colour-region primitives (`find_regions_by_color`)
+    /// with thresholds tuned for the shop price plate. A frame without pixels
+    /// (host tests, synthetic screens) never reports red.
+    bool priceLooksUnaffordable(const AnchorMatch& gift) {
+        if (frame.rgba_data == nullptr || frame.width <= 0 || frame.height <= 0) {
+            return false;
+        }
+        const double scale =
+            static_cast<double>(frame.height > 0 ? frame.height : 720) / 720.0;
+        const int cx = tapX(gift);
+        const int cy = tapY(gift);
+        const int half = std::max(
+            10, static_cast<int>(std::lround(32.0 * scale)));
+        const int top =
+            cy + static_cast<int>(std::lround(18.0 * scale));
+        const int height =
+            std::max(8, static_cast<int>(std::lround(40.0 * scale)));
+        const int min_area = std::max(
+            6, static_cast<int>(std::lround(12.0 * scale * scale)));
+        const std::vector<ColorRegion> red = findRedRegions(
+            frame, cx - half, top, half * 2, height,
+            /*r_min=*/130, /*r_minus_gb_min=*/50, /*g_max=*/150,
+            /*b_max=*/150, min_area, /*min_dist=*/4);
+        return !red.empty();
     }
 
     // ---- action builders ------------------------------------------------
@@ -933,20 +1046,56 @@ struct MirrorShopController::Impl {
 
     // ---- Buy ------------------------------------------------------------
 
+    /// Marks the last candidate tap as a failed buy. It stays in `buy_failed`
+    /// so the same shelf tile is never tapped again until the shelf is
+    /// refreshed; two failures end buying on this shelf.
+    void recordBuyFailure() {
+        if (buy_last_valid) {
+            noteMark(buy_failed, buy_last_id, buy_last_x, buy_last_y);
+        }
+        buy_last_valid = false;
+        ++shelf_buy_failures;
+    }
+
+    /// Shared gate + tap builder for every shelf candidate. Returns false when
+    /// the tile must be skipped (already tapped, known-failed, or red price).
+    bool tryBuyCandidate(const std::string& id, const AnchorMatch& gift,
+                         const char* message, std::optional<ShopAction>* out) {
+        const int x = tapX(gift);
+        const int y = tapY(gift);
+        if (overTapped(buy_marks, id, x, y)) return false;
+        if (nearMark(buy_failed, id, x, y)) return false;
+        // Limbus renders an unaffordable Cost in red under the tile: never tap
+        // it (the popup only costs a round trip through "Insufficient Cost").
+        if (priceLooksUnaffordable(gift)) {
+            noteMark(buy_failed, id, x, y);
+            return false;
+        }
+        noteMark(buy_marks, id, x, y);
+        buy_pending = true;
+        purchase_taps = 0;
+        pending_wait = 0;
+        ++buy_taps;
+        buy_last_valid = true;
+        buy_last_id = id;
+        buy_last_x = x;
+        buy_last_y = y;
+        *out = tap(kStateBuy, id, x, y, message);
+        return true;
+    }
+
     bool buyCandidate(std::optional<ShopAction>* out) {
+        // Two unaffordable/failed taps already proved this shelf is out of
+        // reach; keep the refresh decision to stepBuy().
+        if (shelf_buy_failures >= kMaxShelfBuyFailures) return false;
+
         // (a) rules.must_purchase crops at 0.85.
         for (const std::string& id : rules.must_purchase) {
             AnchorMatch gift;
             if (!find(id, &gift, 0.85f)) continue;
-            if (overTapped(buy_marks, id, tapX(gift), tapY(gift))) continue;
-            noteMark(buy_marks, id, tapX(gift), tapY(gift));
-            buy_pending = true;
-            purchase_taps = 0;
-            pending_wait = 0;
-            ++buy_taps;
-            *out = tap(kStateBuy, id, tapX(gift), tapY(gift),
-                       "buy a must-purchase gift");
-            return true;
+            if (tryBuyCandidate(id, gift, "buy a must-purchase gift", out)) {
+                return true;
+            }
         }
 
         // (b) Aggressive fusion materials at 0.82.
@@ -954,15 +1103,10 @@ struct MirrorShopController::Impl {
             for (const char* id : {kLevelIVToBuy, kLevelIIIToBuy}) {
                 AnchorMatch gift;
                 if (!find(id, &gift, 0.82f)) continue;
-                if (overTapped(buy_marks, id, tapX(gift), tapY(gift))) continue;
-                noteMark(buy_marks, id, tapX(gift), tapY(gift));
-                buy_pending = true;
-                purchase_taps = 0;
-                pending_wait = 0;
-                ++buy_taps;
-                *out = tap(kStateBuy, id, tapX(gift), tapY(gift),
-                           "buy an enhancement material");
-                return true;
+                if (tryBuyCandidate(id, gift, "buy an enhancement material",
+                                    out)) {
+                    return true;
+                }
             }
         }
 
@@ -980,15 +1124,9 @@ struct MirrorShopController::Impl {
                           return tapX(a) < tapX(b);
                       });
             for (const AnchorMatch& hit : hits) {
-                if (overTapped(buy_marks, id, tapX(hit), tapY(hit))) continue;
-                noteMark(buy_marks, id, tapX(hit), tapY(hit));
-                buy_pending = true;
-                purchase_taps = 0;
-                pending_wait = 0;
-                ++buy_taps;
-                *out = tap(kStateBuy, id, tapX(hit), tapY(hit),
-                           "buy an archetype gift");
-                return true;
+                if (tryBuyCandidate(id, hit, "buy an archetype gift", out)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -1093,8 +1231,14 @@ struct MirrorShopController::Impl {
         if (auto action = stepKeywordRefresh()) return *action;
 
         // Pending purchase dialogs take priority over everything else.
+        //
+        // `ego_gift_get_confirm_assets` is shared by the successful "gift
+        // acquired" plate and the "Insufficient Cost" popup (OK at 602,531).
+        // When it appears before `purchase_assets` was ever tapped, the shelf
+        // tap was rejected: remember that tile as unbuyable.
         AnchorMatch ego_confirm;
         if (find(kEgoGiftConfirm, &ego_confirm)) {
+            if (buy_pending && purchase_taps == 0) recordBuyFailure();
             buy_pending = false;
             purchase_taps = 0;
             pending_wait = 0;
@@ -1109,7 +1253,8 @@ struct MirrorShopController::Impl {
                 return tap(kStateBuy, kPurchase, tapX(purchase), tapY(purchase),
                            "press purchase");
             }
-            // The shelf tap never opened the purchase dialog; give up on it.
+            // Already pressed purchase once: the dialog is merely lingering.
+            // Do not mark the tile as unbuyable in that case.
             buy_pending = false;
             purchase_taps = 0;
         }
@@ -1119,12 +1264,13 @@ struct MirrorShopController::Impl {
             return std::nullopt;
         }
 
-        std::optional<ShopAction> action;
-        if (buyCandidate(&action)) return *action;
-
         // Nothing on the shelf: settle the pending selection (if any) first.
         if (buy_pending) {
             if (++pending_wait > 3) {
+                // No purchase dialog after a shelf tap: unaffordable tile. If
+                // purchase was already pressed, the buy succeeded — never mark
+                // it as failed just because the ego plate is slow.
+                if (purchase_taps == 0) recordBuyFailure();
                 buy_pending = false;
                 pending_wait = 0;
             } else {
@@ -1133,7 +1279,22 @@ struct MirrorShopController::Impl {
             }
         }
 
-        const int cost = readMoney(kMyMoneyBBox);
+        const int cost = readShopCost();
+
+        // Upstream `buy_gifts` stops shopping once the wallet is below the
+        // refresh thresholds; below the cheapest gift there is nothing left to
+        // buy either, so skip both the shelf walk and the refresh budget.
+        if (cost >= 0 && cost < kMinGiftCost) {
+            buy_done = true;
+            return wait(kStateBuy,
+                        "buy: cost " + std::to_string(cost) +
+                            " below the " + std::to_string(kMinGiftCost) +
+                            " gift floor; skipping purchases and refreshes",
+                        300);
+        }
+
+        std::optional<ShopAction> action;
+        if (buyCandidate(&action)) return *action;
 
         // Keyword refresh first (300+), then the normal refresh (200+).
         if (!keyword_refresh_blocked &&
@@ -1155,6 +1316,12 @@ struct MirrorShopController::Impl {
             AnchorMatch refresh;
             if (find(kRefresh, &refresh)) {
                 ++normal_refreshes;
+                // A normal refresh replaces the shelf: drop the per-shelf
+                // tap/failure history so the new stock can be bought.
+                buy_marks.clear();
+                buy_failed.clear();
+                shelf_buy_failures = 0;
+                buy_last_valid = false;
                 return tap(kStateBuy, kRefresh, tapX(refresh), tapY(refresh),
                            "refresh the shop");
             }
@@ -1204,7 +1371,8 @@ struct MirrorShopController::Impl {
             -> std::optional<ShopAction> {
             std::vector<AnchorMatch> hits = findAll(id, 0.80f);
             // Upstream `processing_coordinates` sorts top-to-bottom, then
-            // left-to-right (a 40 px row bucket at 720p).
+            // left-to-right (a 40 px row bucket at 720p) and de-duplicates
+            // positions across categories.
             std::sort(hits.begin(), hits.end(),
                       [](const AnchorMatch& a, const AnchorMatch& b) {
                           const int a_row = tapY(a) / 40;
@@ -1213,7 +1381,7 @@ struct MirrorShopController::Impl {
                           return tapX(a) < tapX(b);
                       });
             for (const AnchorMatch& gift : hits) {
-                if (nearMark(fuse_marks, id, tapX(gift), tapY(gift))) continue;
+                if (nearAnyMark(fuse_marks, tapX(gift), tapY(gift))) continue;
                 noteMark(fuse_marks, id, tapX(gift), tapY(gift));
                 ++fuse_picks;
                 return tap(kStateFuse, id, tapX(gift), tapY(gift),
@@ -1222,15 +1390,42 @@ struct MirrorShopController::Impl {
             return std::nullopt;
         };
 
-        for (const std::string& path : rules.fusion_result) {
-            if (!fusionResultMatches(path, archetype)) continue;
-            if (auto action = pickFrom(path, "pick a formula gift for fusion")) {
-                return action;
-            }
-        }
+        // `in_shop.py:563-584` (`fuse_useless_gifts`): the discardable gift
+        // list is built from `must_be_abandoned` AND every `shop_sell_list`
+        // archetype's in-panel gift icon
+        // (`mirror/shop/enhance_gifts/<system>`, 20x21 — *not* the 14x18
+        // `shop_<system>` shelf badge). Missing the second category is why the
+        // live run only saw one selectable gift while the player owned several.
         for (const std::string& id : rules.must_be_abandoned) {
             if (auto action =
                     pickFrom(id, "pick a discardable gift for fusion")) {
+                return action;
+            }
+        }
+        if (team != nullptr) {
+            for (int discard : team->discard_gift_archetypes) {
+                if (discard < 0 || discard >= 10) continue;
+                // Upstream never puts the team's own system in `shop_sell_list`.
+                // Even a malformed config must not burn the team's gifts while
+                // `keep_archetype_gifts` is on, except in aggressive mode.
+                if (discard == archetype && team->keep_archetype_gifts &&
+                    team->shop_strategy != 2) {
+                    continue;
+                }
+                const std::string id =
+                    "mirror/shop/enhance_gifts/" +
+                    std::string(MirrorTeamConfig::archetypeName(discard));
+                if (auto action = pickFrom(
+                        id, "pick a discardable archetype gift for fusion")) {
+                    return action;
+                }
+            }
+        }
+        // System fusion (`in_shop.py:683-745`): formula gifts of the active
+        // archetype, picked after the useless ones were already consumed.
+        for (const std::string& path : rules.fusion_result) {
+            if (!fusionResultMatches(path, archetype)) continue;
+            if (auto action = pickFrom(path, "pick a formula gift for fusion")) {
                 return action;
             }
         }
@@ -1247,6 +1442,7 @@ struct MirrorShopController::Impl {
         fuse_keyword_tapped = false;
         fuse_keyword_taps = 0;
         fuse_wait = 0;
+        fuse_scrolled = false;
         fuse_marks.clear();
         if (fuse_cycles >= 3 || fuse_tries >= 4) {
             fuse_done = true;
@@ -1392,6 +1588,25 @@ struct MirrorShopController::Impl {
                             fuse_wait = 0;
                             return *action;
                         }
+                        // Upstream (`in_shop.py:669-675`) drags the gift list
+                        // down once to reveal more tiles before it concludes
+                        // that fewer than three gifts are selectable. Positions
+                        // shift with the drag, so drop the tap history.
+                        if (!fuse_scrolled) {
+                            AnchorMatch block;
+                            if (find(kGiftsListBlock, &block)) {
+                                fuse_scrolled = true;
+                                fuse_wait = 0;
+                                fuse_marks.clear();
+                                return swipe(
+                                    kStateFuse, kGiftsListBlock, tapX(block),
+                                    tapY(block), tapX(block),
+                                    tapY(block) +
+                                        scaledUpstream(500, frame.height),
+                                    kSwipeDurationMs,
+                                    "scroll the fusion gift list");
+                            }
+                        }
                         // Upstream `fuse_useless_gifts` returns when fewer than
                         // three gifts can be selected (`len(my_list) <= 2`).
                         if (++fuse_wait > 2) {
@@ -1454,33 +1669,36 @@ struct MirrorShopController::Impl {
                         fuse_done = true;
                         return std::nullopt;
                     }
-                    // Clear a leftover post-fuse preview / result dialog before
-                    // dismissing the panel, so it can never be left on screen.
+                    if (fuse_exit_taps >= kFuseExitMaxTaps) {
+                        // Bounded: even if the panel refuses to close, hand the
+                        // frame back so Leave can retry the close path.
+                        fuse_done = true;
+                        return std::nullopt;
+                    }
+                    // A real post-fuse result plate is the only thing the ✓
+                    // (`ego_gift_get_confirm_assets`) may dismiss here.
+                    // `enhance_and_fuse_and_sell_confirm_assets` is the panel's
+                    // own greyed-out confirm: tapping it NEVER closes Fusion
+                    // (live bug: three taps, panel stayed open).
                     AnchorMatch ego_confirm;
-                    if (fuse_exit_taps < 3 &&
-                        find(kEgoGiftConfirm, &ego_confirm)) {
+                    if (find(kEgoGiftConfirm, &ego_confirm)) {
                         ++fuse_exit_taps;
                         return tap(kStateFuse, kEgoGiftConfirm,
                                    tapX(ego_confirm), tapY(ego_confirm),
                                    "dismiss the fused gift result");
                     }
-                    AnchorMatch preview;
-                    if (fuse_exit_taps < 3 && find(kSellConfirm, &preview)) {
-                        ++fuse_exit_taps;
-                        return tap(kStateFuse, kSellConfirm, tapX(preview),
-                                   tapY(preview), "dismiss the fusion preview");
-                    }
+                    // Upstream closes the panel with
+                    // `mouse_click_blank(times=3)` + `return_assets`
+                    // (`in_shop.py:677`, `1349-1351`). The bottom-right return
+                    // button is the in-panel close; the blank corner is the
+                    // fallback when it is not rendered.
                     AnchorMatch ret;
                     if (find(kReturn, &ret)) {
                         ++fuse_exit_taps;
-                        if (fuse_exit_taps >= 3) fuse_done = true;
                         return tap(kStateFuse, kReturn, tapX(ret), tapY(ret),
                                    "leave the fusion panel");
                     }
-                    if (++fuse_exit_taps > 3) {
-                        fuse_done = true;
-                        return std::nullopt;
-                    }
+                    ++fuse_exit_taps;
                     const int fw = frame.width > 0 ? frame.width : 1280;
                     const int fh = frame.height > 0 ? frame.height : 720;
                     return tap(kStateFuse, std::string(),
@@ -1659,18 +1877,46 @@ struct MirrorShopController::Impl {
     /// reset and control goes back to `runMirror()`'s recovery ladder instead
     /// of spinning here forever.
     std::optional<ShopAction> stepLeave() {
-        AnchorMatch confirm;
-        if (find(kLeaveConfirm, &confirm)) {
-            leave_waits = 0;
-            return tap(kStateLeave, kLeaveConfirm, tapX(confirm), tapY(confirm),
-                       "confirm leaving the mirror shop");
+        // `leave_shop_confirm_assets` is a 26x18 checkmark that also matches the
+        // greyed-in ✓ of an open Fusion / Enhance panel. Live bug: with the
+        // fusion panel still open, Leave tapped that confirm forever without
+        // ever pressing `leave_assets`. Only accept it after the leave button
+        // was actually tapped, and prefer it while the confirmation is up.
+        if (leave_clicked) {
+            AnchorMatch confirm;
+            if (find(kLeaveConfirm, &confirm)) {
+                leave_waits = 0;
+                return tap(kStateLeave, kLeaveConfirm, tapX(confirm),
+                           tapY(confirm), "confirm leaving the mirror shop");
+            }
         }
+
         AnchorMatch leave;
         if (find(kLeave, &leave)) {
             leave_waits = 0;
+            leave_clicked = true;
             return tap(kStateLeave, kLeave, tapX(leave), tapY(leave),
                        "leave the mirror shop");
         }
+
+        // No leave control yet and no leave tap either: a sub-panel is still
+        // covering the bottom-right corner. Close it with the shop return
+        // button (heal's return is the same control on the heal page) instead
+        // of counting straight toward the recovery ladder.
+        if (!leave_clicked) {
+            AnchorMatch ret;
+            if (find(kReturn, &ret)) {
+                leave_waits = 0;
+                return tap(kStateLeave, kReturn, tapX(ret), tapY(ret),
+                           "close the open shop panel before leaving");
+            }
+            if (find(kHealReturn, &ret)) {
+                leave_waits = 0;
+                return tap(kStateLeave, kHealReturn, tapX(ret), tapY(ret),
+                           "close the heal panel before leaving");
+            }
+        }
+
         if (++leave_waits > 15) {
             resetAll();
             return std::nullopt;
@@ -1717,6 +1963,13 @@ struct MirrorShopController::Impl {
         keyword_cycles = 0;
         keyword_refresh_blocked = false;
         buy_marks.clear();
+        buy_failed.clear();
+        shelf_buy_failures = 0;
+        buy_last_valid = false;
+        buy_last_id.clear();
+        buy_last_x = 0;
+        buy_last_y = 0;
+        last_shop_cost = -1;
 
         fuse_phase = FusePhase::Open;
         fuse_cycles = 0;
@@ -1728,6 +1981,7 @@ struct MirrorShopController::Impl {
         fuse_open_taps = 0;
         fuse_exit_taps = 0;
         fuse_wait = 0;
+        fuse_scrolled = false;
         fuse_marks.clear();
 
         enhance_panel_open = false;
@@ -1745,6 +1999,7 @@ struct MirrorShopController::Impl {
         enhanced_positions.clear();
 
         leave_waits = 0;
+        leave_clicked = false;
     }
 };
 
@@ -1775,6 +2030,10 @@ bool MirrorShopController::visitActive() const noexcept {
 
 std::string MirrorShopController::stageName() const {
     return stageStateName(impl_->stage);
+}
+
+int MirrorShopController::lastShopCost() const noexcept {
+    return impl_->last_shop_cost;
 }
 
 bool MirrorShopController::dialogVisible() const {
