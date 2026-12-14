@@ -1653,13 +1653,16 @@ struct MirrorShopController::Impl {
                                    tapY(ego_confirm), "collect the fused gift");
                     }
                     AnchorMatch confirm;
-                    if (find(kSellConfirm, &confirm) && fuse_wait < 10) {
+                    if (find(kSellConfirm, &confirm) && fuse_wait < 2) {
                         ++fuse_wait;
                         return tap(kStateFuse, kSellConfirm, tapX(confirm),
                                    tapY(confirm), "confirm the fusion");
                     }
-                    if (++fuse_wait > 10) {
-                        completeFuseCycle(false);
+                    if (++fuse_wait > 5) {
+                        // If we already confirmed the fusion and the outer
+                        // `MIRROR_ACQUIRE_GIFT` rung collected the result,
+                        // `ego_gift_get_confirm` will not reappear here.
+                        completeFuseCycle(/*success=*/true);
                         continue;
                     }
                     return wait(kStateFuse, "fuse: waiting for the fusion confirm");
@@ -1766,7 +1769,9 @@ struct MirrorShopController::Impl {
 
         // Closing (`in_shop.py:1050-1060` + `mouse_click_blank`): once the
         // budget is spent (or nothing is left to enhance), leave the panel
-        // before advancing to Leave. At most two close taps.
+        // before advancing to Leave. NEVER skip the close tap just because
+        // `power_up_assets` is greyed out (unaffordable/max-tier gift selected):
+        // live phone left the Enhance panel open and starved `stepLeave()`.
         if (enhance_closing || enhancements >= 4 || enhance_stale >= 2) {
             enhance_closing = true;
             AnchorMatch ret;
@@ -1776,8 +1781,13 @@ struct MirrorShopController::Impl {
                 return tap(kStateEnhance, kReturn, tapX(ret), tapY(ret),
                            "close the enhancement panel");
             }
-            const bool controls = find(kPowerUp) || find(kSortButton);
-            if (controls && enhance_close_taps < 2) {
+            // If `leave_assets` is already visible (and no return button), the
+            // Enhance panel is already closed and we are back on the main shop.
+            if (find(kLeave)) {
+                enhance_done = true;
+                return std::nullopt;
+            }
+            if (enhance_close_taps < 2) {
                 ++enhance_close_taps;
                 if (enhance_close_taps >= 2) enhance_done = true;
                 const int fw = frame.width > 0 ? frame.width : 1280;
@@ -1914,6 +1924,20 @@ struct MirrorShopController::Impl {
                 leave_waits = 0;
                 return tap(kStateLeave, kHealReturn, tapX(ret), tapY(ret),
                            "close the heal panel before leaving");
+            }
+            // Enhance and modal popups have no `return_assets` button —
+            // upstream dismisses them by clicking a blank corner outside the
+            // modal (`mouse_click_blank`). Try up to 3 blank taps when a shop
+            // sub-panel was opened or is visibly covering `leave_assets`.
+            if ((enhance_panel_open || dialogVisible()) &&
+                (leave_waits == 2 || leave_waits == 5 || leave_waits == 8)) {
+                ++leave_waits;
+                const int fw = frame.width > 0 ? frame.width : 1280;
+                const int fh = frame.height > 0 ? frame.height : 720;
+                return tap(kStateLeave, std::string(),
+                           static_cast<int>(std::lround(fw * 0.05)),
+                           static_cast<int>(std::lround(fh * 0.05)),
+                           "dismiss lingering shop panel before leaving");
             }
         }
 
