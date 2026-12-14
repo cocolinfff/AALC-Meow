@@ -678,6 +678,7 @@ struct TaskRunner::Impl {
     int floor_detect_step = 0;
     /// Reward-card stage (0 = select a `gain_*` card, 1 = tap confirm).
     int reward_card_stage = 0;
+    int reward_card_empty_waits = 0;
     int64_t reward_card_retry_at_ms = 0;
     /// Mid-run E.G.O gift pick (`mirror.py:1441-1594`).
     int acquire_gifts_picked = 0;
@@ -4345,26 +4346,35 @@ struct TaskRunner::Impl {
     /// order, then taps `get_reward_card_confirm_assets`; if the confirm stays on
     /// screen it is re-tapped only after `_CLAIM_RETRY_DELAY` (5 s).
     bool handleMirrorRewardCard(const FrameView& frame, TaskStep& step) {
+        // An Encounter Reward Card screen NEVER appears inside a Mirror Shop
+        // visit; short-circuit so Shop Skill Replacement / Enhance checkmarks
+        // can never be mistaken for `get_reward_card_confirm_assets`.
+        if (shop_controller.visitActive()) {
+            reward_card_stage = 0;
+            reward_card_empty_waits = 0;
+            reward_card_retry_at_ms = 0;
+            return false;
+        }
         const char* const* const card_order =
             rewardCardModel(reward_cards_select);
-        // `get_reward_card_confirm_assets` / `continue_choosing_assets` are
-        // small plates: strictly Clam (they false-matched the Shop under
-        // Normal/Aggressive). The page title stays a wide probe.
-        const bool page =
-            findWide(frame, id::kMirrorEncounterReward).found ||
-            probe(frame, id::kMirrorRewardCardConfirm, SearchWindow::Clam).found ||
+        // Strictly Clam on all three predicates, and NEVER treat a bare 24x18
+        // checkmark (`get_reward_card_confirm_assets`) as a reward-card page
+        // unless we already selected a card (`reward_card_stage == 1`).
+        const bool title_found =
+            probe(frame, id::kMirrorEncounterReward, SearchWindow::Clam).found;
+        const bool continue_found =
             probe(frame, id::kMirrorContinueChoosing, SearchWindow::Clam).found;
+        const bool confirm_found =
+            reward_card_stage == 1 &&
+            probe(frame, id::kMirrorRewardCardConfirm, SearchWindow::Clam).found;
+        const bool page = title_found || continue_found || confirm_found;
         if (!page) {
             // A card was picked: reset the stage for the next encounter.
             if (reward_card_stage != 0) {
                 reward_card_stage = 0;
                 reward_card_retry_at_ms = 0;
             }
-            for (std::size_t i = 0; i < kRewardCardModelSize; ++i) {
-                if (findWide(frame, card_order[i]).found) {
-                    reward_card_stage = 0;
-                }
-            }
+            reward_card_empty_waits = 0;
             return false;
         }
 
@@ -4372,6 +4382,7 @@ struct TaskRunner::Impl {
         Hit again = probe(frame, id::kMirrorContinueChoosing, SearchWindow::Clam);
         if (again.found) {
             reward_card_stage = 0;
+            reward_card_empty_waits = 0;
             step = tapStep("MIRROR_REWARD_CARD", id::kMirrorContinueChoosing,
                            again.match.tap_x, again.match.tap_y, 900,
                            "choose another reward card");
@@ -4410,6 +4421,7 @@ struct TaskRunner::Impl {
             Hit card = findWide(frame, card_id);
             if (!card.found) continue;
             reward_card_stage = 1;
+            reward_card_empty_waits = 0;
             reward_card_retry_at_ms = 0;
             step = tapStep("MIRROR_REWARD_CARD", card_id, card.match.tap_x,
                            card.match.tap_y, 700,
@@ -4417,12 +4429,17 @@ struct TaskRunner::Impl {
             return true;
         }
 
-        // Only the title is visible: wait for the cards to render.
-        step = waitStep("MIRROR_REWARD_CARD", 500,
-                        "waiting for the reward cards to render");
-        step.anchor = id::kMirrorEncounterReward;
-        step.matched = true;
-        return true;
+        // Only the title is visible: wait briefly for the cards to render,
+        // bounded at 3 ticks so a false title match can never swallow frames
+        // indefinitely.
+        if (++reward_card_empty_waits <= 3) {
+            step = waitStep("MIRROR_REWARD_CARD", 500,
+                            "waiting for the reward cards to render");
+            step.anchor = id::kMirrorEncounterReward;
+            step.matched = true;
+            return true;
+        }
+        return false;
     }
 
     // ---- mid-run E.G.O gift acquisition (`mirror.py:1441-1594`) ----------
@@ -6064,6 +6081,7 @@ struct TaskRunner::Impl {
         hard_mode = config.hard_mirror;
         hard_reward_eligible = config.hard_mirror;
         reward_card_stage = 0;
+        reward_card_empty_waits = 0;
         reward_card_retry_at_ms = 0;
         acquire_gifts_picked = 0;
         acquire_gift_select_taps = 0;
