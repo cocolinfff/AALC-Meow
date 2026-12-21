@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import io.github.aalc.android.app.data.AppLogStore
 import io.github.aalc.android.daemon.AalcShizukuUserService
 import io.github.aalc.android.ipc.DaemonConstants
 import io.github.aalc.android.ipc.IAalcDaemonService
@@ -40,6 +41,8 @@ data class LogEntry(
     val level: String,
     val tag: String,
     val message: String,
+    /** Wall-clock time used by persistent log files / feedback window filtering. */
+    val epochMs: Long = System.currentTimeMillis(),
 )
 
 /**
@@ -80,6 +83,7 @@ class DaemonClient(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val timeFormat = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+    private val logStore = AppLogStore.get(context)
 
     private val _state = MutableStateFlow(DebugUiState(shizukuAvailable = pingShizuku()))
     val state: StateFlow<DebugUiState> = _state.asStateFlow()
@@ -746,12 +750,17 @@ class DaemonClient(private val context: Context) {
 
     private fun log(level: String, tag: String, message: String) {
         Log.d(LOG_TAG, "[$level/$tag] $message")
+        val nowMs = System.currentTimeMillis()
         val entry = LogEntry(
             time = LocalTime.now().format(timeFormat),
             level = level,
             tag = tag,
             message = message,
+            epochMs = nowMs,
         )
+        // Persist every console line so diagnostics survive restarts/reboots and
+        // can be collected into the manual feedback zip.
+        logStore.append(entry)
         _state.update { old -> old.copy(logs = (old.logs + entry).takeLast(MAX_LOG_LINES)) }
     }
 

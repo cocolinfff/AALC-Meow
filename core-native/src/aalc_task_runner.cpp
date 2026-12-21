@@ -116,6 +116,21 @@ constexpr int kEventChanceStart = 15;
 /// Frames a dead choice panel (locked option, no Skip on screen) may hold before
 /// the handler releases the frame to the caller's recovery ladder.
 constexpr int kEventDeadWaitBudget = 6;
+/// Disabled Skip taps a dead choice panel may swallow before the handler tries
+/// pressing the option row interiors instead (live 06:14 event: Skip is greyed
+/// out while a choice is required and swallowed 85 taps over 3 minutes).
+constexpr int kEventDeadSkipBudget = 3;
+/// Interior-centre fallback presses on a dead choice panel: both the matched
+/// row and the next stacked row (the matcher often only sees the first bracket).
+constexpr int kEventDeadCenterBudget = 6;
+/// `event/select_first_option_assets` is only the ~26px left bracket of an
+/// option row ~480px wide at 720p; tapping the bracket edge did not activate
+/// the choice on the live phone, so option picks land ~230px further right.
+constexpr int kEventOptionInteriorOffset = 230;
+/// Vertical pitch between stacked option rows at 720p.
+constexpr int kEventRowPitch = 96;
+/// Longer press for the dead-panel option fallback (ms).
+constexpr int kEventDeadPressMs = 120;
 /// Reward / reward-card confirm retry delay (upstream `_CLAIM_RETRY_DELAY`).
 constexpr int kClaimRetryDelayMs = 5000;
 /// Upstream `mirror.py:586` taps `claim_rewards_confirm_assets` with
@@ -313,6 +328,10 @@ const char* const kCombatTurn = "battle/turn_assets";
 const char* const kCombatWinRateCard = "battle/win_rate_card";
 const char* const kCombatGearRight = "battle/gear_right";
 const char* const kCombatInMirror = "battle/in_mirror_assets";
+/// The in-battle unit-status / card carousel toggle. Upstream
+/// `battle.py:270-273` closes that panel by clicking an offset from this
+/// anchor; it must never be confused with `base/leave_up_assets`.
+const char* const kBattleViewStatus = "battle/view_status_assets";
 const char* const kCombatFinishConfirm = "battle/battle_finish_confirm_assets";
 const char* const kCombatContinue = "battle/continue_assets";
 const char* const kCombatDeadAll = "battle/dead_all";
@@ -742,6 +761,8 @@ struct TaskRunner::Impl {
         event_option_steps = 0;
         event_options_dead = false;
         event_dead_wait_ticks = 0;
+        event_dead_skip_taps = 0;
+        event_dead_center_taps = 0;
         event_chance = kEventChanceStart;
         event_effect_pending = false;
     }
@@ -761,6 +782,10 @@ struct TaskRunner::Impl {
     /// Frames a dead choice panel (locked option, no Skip on screen) may hold
     /// before the handler releases the frame to the caller's recovery ladder.
     int event_dead_wait_ticks = 0;
+    /// Disabled-Skip taps already spent on this dead panel, and interior-centre
+    /// fallback presses already tried afterwards.
+    int event_dead_skip_taps = 0;
+    int event_dead_center_taps = 0;
     /// Once event_chance hits zero the handler stops picking cards and taps the
     /// terminal ladder (`skip` / `continue` / `proceed`) to force the event
     /// closed (`mirror.py:1282`).
@@ -775,6 +800,13 @@ struct TaskRunner::Impl {
     bool map_nodes_scanned = false;
     int map_camera_drags = 0;
     bool map_tapped_pending_enter = false;
+    /// Set while waiting for `enter_assets` after tapping the bus anchor itself.
+    /// Upstream `search_road_from_road_map()` / `enter_next_node()` first taps
+    /// `mybus_default_distance` as a shortcut (and again as a fallback after a
+    /// road slot fails to reveal Enter); on the live game tapping the bus opens
+    /// the node-confirm panel even when the road-slot coordinates miss.
+    bool map_pending_bus_click = false;
+    bool map_bus_click_tried = false;
     int map_enter_retries = 0;
     int map_dpad_direction = 0;  ///< -1 up, 0 mid, +1 down (keyboard navigation)
     /// Bitmask of the three road slots (`search_road.py`) tried since the last
@@ -1142,6 +1174,14 @@ struct TaskRunner::Impl {
         // tapped with a disconnect companion signal, see `handleGuards()`).
         if (anchor_id == id::kRetry) {
             return 3;
+        }
+        // `base/leave_up_assets` is a generic white triangle. It false-matched
+        // the unit-info carousel's pager arrow while a battle was running and,
+        // because its default budget is unlimited, looped until manual BACK
+        // (live 12-21 09:03-09:12). It is now result-screen-only AND bounded.
+        if (anchor_id == id::kLeaveUp || anchor_id == id::kLeaveUpConfirm ||
+            anchor_id == id::kBattleViewStatus) {
+            return 6;
         }
         // Ordinary buttons are not toggles: effectively unlimited (the daily
         // pipelines repeat them `set_EXP_count` / `set_thread_count` times).
@@ -1703,14 +1743,41 @@ struct TaskRunner::Impl {
     /// the battle result was confirmed.
     bool handleCombat(const FrameView& frame, TaskStep& step) {
         // `continue_assets` sits ABOVE the finish confirm so an accidental pause
-        // clears before the result dialog is acknowledged.
-        static const LadderEntry pre_combat[] = {
-            {id::kLeaveUpConfirm, kLeaveUpSettleMs},
-            {id::kLeaveUp, kLeaveUpSettleMs},
-            {id::kCombatContinue, 700},
-        };
-        if (tapLadder(frame, pre_combat,
-                      sizeof(pre_combat) / sizeof(pre_combat[0]), "COMBAT", step)) {
+        // clears before the result dialog is acknowledged. Strictly Clam: the
+        // old escalating `tapLadder` let `base/leave_up_assets` (white triangle)
+        // false-match the carousel pager arrow under Normal/Aggressive and loop
+        // forever (live 12-21 09:03-09:12). Leave-up is handled ONLY after the
+        // battle-result / statistics furniture is visible, like upstream
+        // `battle.py:494-498`.
+        Hit cont = probe(frame, id::kCombatContinue, SearchWindow::Clam);
+        if (cont.found) {
+            step = tapStep("COMBAT", id::kCombatContinue,
+                           cont.match.tap_x, cont.match.tap_y, 700,
+                           "resume the paused battle");
+            return true;
+        }
+
+        // In-battle unit-status panel (the one with the ◀ ▶ unit carousel).
+        // Upstream clicks an offset from `battle/view_status_assets` to dismiss
+        // it; leaving it open made every combat control invisible to the
+        // runner. Clam-only so a stray triangle full-frame can never match.
+        Hit view_status = probe(frame, id::kBattleViewStatus, SearchWindow::Clam);
+        if (view_status.found &&
+            tapsOf(id::kBattleViewStatus) < tapBudgetFor(id::kBattleViewStatus)) {
+            noteTapOf(id::kBattleViewStatus);
+            const int fw = frame.width > 0 ? frame.width : 1280;
+            const int fh = frame.height > 0 ? frame.height : 720;
+            const float s = static_cast<float>(fh) / 1440.0f;
+            const int vx = std::clamp(
+                static_cast<int>(std::lround(
+                    static_cast<double>(view_status.match.tap_x) + 100.0 * s)),
+                10, fw - 10);
+            const int vy = std::clamp(
+                static_cast<int>(std::lround(
+                    static_cast<double>(view_status.match.tap_y) - 500.0 * s)),
+                10, fh - 10);
+            step = tapStep("COMBAT_VIEW_STATUS", id::kBattleViewStatus, vx, vy, 600,
+                           "close the battle unit-status view");
             return true;
         }
 
@@ -1726,6 +1793,11 @@ struct TaskRunner::Impl {
         // an escalating `find()` parked non-battles in COMBAT_PLAYING.
         Hit pause = probe(frame, id::kCombatPause, SearchWindow::Clam);
         if (pause.found) {
+            // Auto combat started: re-arm the P -> Enter sequence for the next
+            // turn / battle (live 12-21 00:40: a special battle subtitle kept
+            // the hotkey screen up, so key_stage stayed mid-sequence and the
+            // runner spammed P/Enter every 1.5 s for minutes).
+            key_stage = 0;
             step = waitStep("COMBAT_PLAYING", 1200,
                             "battle animation playing (pause icon visible); waiting");
             step.anchor = id::kCombatPause;
@@ -1777,18 +1849,32 @@ struct TaskRunner::Impl {
                     step = combatTouchFallback(frame, "COMBAT_TOUCH_P");
                     return true;
                 }
-
-                TaskStep keyed = keyStep("COMBAT_KEY_ENTER", keys::kEnter, 400,
-                                         "inject KEYCODE_ENTER (auto combat)");
-                keyed.matched = true;
-                key_stage = 0;
-                if (keyed.tapped || config.dry_run) {
-                    step = keyed;
+                if (key_stage == 1) {
+                    TaskStep keyed = keyStep("COMBAT_KEY_ENTER", keys::kEnter, 400,
+                                             "inject KEYCODE_ENTER (auto combat)");
+                    keyed.matched = true;
+                    if (keyed.tapped || config.dry_run) {
+                        key_stage = 2;
+                        step = keyed;
+                        return true;
+                    }
+                    key_stage = 0;
+                    combat_touch_only = true;
+                    combat_touch_stage = 0;
+                    step = combatTouchFallback(frame, "COMBAT_TOUCH_ENTER");
                     return true;
                 }
-                combat_touch_only = true;
+                // key_stage == 2: P + Enter were both injected, yet the very
+                // next frame still shows the win-rate / turn hotkey screen
+                // (auto combat never started). On the live phone a special
+                // battle subtitle ("THE CURSED WOODEN DOLL HAS STOPPED MOVING…")
+                // swallowed P and Enter forever: the old code alternated P and
+                // Enter every 1.5 s for 6+ minutes. Do what upstream's
+                // `mouse_click_rate` does: perform one touch action on the
+                // win-rate control, then retry P -> Enter next frame.
+                key_stage = 0;
                 combat_touch_stage = 0;
-                step = combatTouchFallback(frame, "COMBAT_TOUCH_ENTER");
+                step = combatTouchFallback(frame, "COMBAT_TOUCH_RETRY");
                 return true;
             }
             // Touch-only: win-rate card (nudged by +50,-50 * s) then gear_right.
@@ -1797,6 +1883,35 @@ struct TaskRunner::Impl {
         }
 
         Hit finish = find(frame, id::kCombatFinishConfirm);
+        const bool result_visible =
+            finish.found ||
+            probe(frame, id::kMirrorRewardStats, SearchWindow::Clam).found;
+        if (result_visible) {
+            // Upstream `battle.py:494-498`: only here (after the finish confirm
+            // / battle statistics plate is visible) are `base/leave_up_assets`
+            // and its confirm dialog legal targets. Both stay Clam-only and
+            // carry a tiny tap budget in `tapBudgetFor`.
+            Hit leave_confirm = probe(frame, id::kLeaveUpConfirm, SearchWindow::Clam);
+            if (leave_confirm.found &&
+                tapsOf(id::kLeaveUpConfirm) < tapBudgetFor(id::kLeaveUpConfirm)) {
+                noteTapOf(id::kLeaveUpConfirm);
+                step = tapStep("COMBAT_LEAVE_UP", id::kLeaveUpConfirm,
+                               leave_confirm.match.tap_x,
+                               leave_confirm.match.tap_y, kLeaveUpSettleMs,
+                               "confirm leaving up after the battle");
+                return true;
+            }
+            Hit leave_up = probe(frame, id::kLeaveUp, SearchWindow::Clam);
+            if (leave_up.found &&
+                tapsOf(id::kLeaveUp) < tapBudgetFor(id::kLeaveUp)) {
+                noteTapOf(id::kLeaveUp);
+                step = tapStep("COMBAT_LEAVE_UP", id::kLeaveUp,
+                               leave_up.match.tap_x, leave_up.match.tap_y,
+                               kLeaveUpSettleMs,
+                               "leave up from the battle result screen");
+                return true;
+            }
+        }
         if (finish.found) {
             combat_finished = true;
             step = tapStep("BATTLE_FINISH", id::kCombatFinishConfirm,
@@ -1896,6 +2011,17 @@ struct TaskRunner::Impl {
                     static_cast<double>(card.match.tap_y) - 50.0 * s));
                 return tapStep(state_name, id::kCombatWinRateCard, x, y, 500,
                                "touch fallback: win-rate card");
+            }
+            // Some battle overlays expose only the small win-rate emblem
+            // (`battle/win_rate_assets`, tap [1004,546] on the live phone)
+            // without the full card crop: tap it directly to dismiss the
+            // blocking banner and let the next P+Enter sequence start combat.
+            Hit rate = find(frame, id::kCombatWinRate, 0.75f);
+            if (rate.found) {
+                combat_touch_stage = 1;
+                return tapStep(state_name, id::kCombatWinRate,
+                               rate.match.tap_x, rate.match.tap_y, 500,
+                               "touch fallback: win-rate emblem");
             }
         }
         Hit gear = find(frame, id::kCombatGearRight);
@@ -3581,6 +3707,7 @@ struct TaskRunner::Impl {
         // (2) A failed run's own dialog. Upstream only taps it inside the
         //     failed-run branch (`mirror.py:284-288`): never on a 100% clear.
         if (failed_confirm.found && defeat_context) {
+            reward_claimed_latched = true;
             mirror_reward_stage = 0;
             step = tapStep("MIRROR_REWARD", id::kMirrorFailedConfirm,
                            failed_confirm.match.tap_x, failed_confirm.match.tap_y,
@@ -3591,6 +3718,12 @@ struct TaskRunner::Impl {
         // (3) Confirm plate: 5 s retry delay while it stays on screen, and at
         //     most 3 taps per reward visit so it can never oscillate forever.
         if (confirm.found) {
+            // `claim_rewards_confirm_assets` is the claim dialog's own button.
+            // Live 12-21 00:48: the reward page never exposed
+            // `rewards_acquired_assets` (only claim -> use_enkephalin ->
+            // confirm -> renew), so this latch stayed false, `completed` never
+            // advanced, and the next run skipped its in-dungeon team formation.
+            reward_claimed_latched = true;
             if (mirror_reward_confirm_taps >= 3) {
                 // Not a matched wait: a confirm that never answers must let the
                 // stall watchdog take over instead of spinning here forever.
@@ -3663,6 +3796,7 @@ struct TaskRunner::Impl {
         // (5) `save_rewards` + hard: keep the rewards by paying enkephalin.
         if (!failed_run && config.save_rewards && hard_reward_eligible) {
             if (use_enk.found) {
+                reward_claimed_latched = true;
                 const int x = static_cast<int>(std::lround(
                     static_cast<double>(use_enk.match.tap_x) - 300.0 * s));
                 mirror_reward_stage = 0;
@@ -3684,6 +3818,7 @@ struct TaskRunner::Impl {
 
         // (6) Claim the reward list (bounded per claim dialog, see above).
         if (claim_tap_due) {
+            reward_claimed_latched = true;
             ++mirror_reward_claim_taps;
             mirror_reward_claim_at_ms = now;
             mirror_reward_stage = 1;
@@ -3696,6 +3831,7 @@ struct TaskRunner::Impl {
         // (7) Plain use-enkephalin (a run that is not saving rewards) — and the
         //     right-hand button of the claim dialog opened in (6).
         if (use_enk.found) {
+            reward_claimed_latched = true;
             mirror_reward_stage = 0;
             step = tapStep("MIRROR_REWARD", id::kMirrorRewardUseEnkephalin,
                            use_enk.match.tap_x, use_enk.match.tap_y, 900,
@@ -3708,6 +3844,7 @@ struct TaskRunner::Impl {
         //      run (`mirror.py:601-606`). Never before the claim that opens it.
         if (forfeit.found && failed_run &&
             (mirror_reward_claim_taps > 0 || !claim.found)) {
+            reward_claimed_latched = true;
             mirror_reward_stage = 0;
             step = tapStep("MIRROR_REWARD", id::kMirrorRewardForfeit,
                            forfeit.match.tap_x, forfeit.match.tap_y, 900,
@@ -5063,8 +5200,14 @@ struct TaskRunner::Impl {
                 const AnchorMatch& pick = cards[static_cast<std::size_t>(index)];
                 ++event_option_taps;
                 if (--event_chance <= 0) event_options_dead = true;
+                const int fw = frame.width > 0 ? frame.width : 1280;
+                const float sx = static_cast<float>(fw) / 1280.0f;
+                const int interior_x = std::min(
+                    fw - 10,
+                    pick.tap_x + static_cast<int>(std::lround(
+                                     kEventOptionInteriorOffset * sx)));
                 step = tapStep("MIRROR_EVENT", id::kEventFirstOption,
-                               pick.tap_x, pick.tap_y, 900,
+                               interior_x, pick.tap_y, 900,
                                "pick event option #" + std::to_string(index + 1) +
                                    " of " + std::to_string(count));
                 return true;
@@ -5075,12 +5218,48 @@ struct TaskRunner::Impl {
         // resort is upstream's `skip` (`mirror.py:1391`, `times=6`). The
         // anti-spin ladder bounds it; the stall watchdog is the final backstop.
         const Hit skip = find(frame, id::kEventSkip);
-        if (skip.found) {
+        if (skip.found &&
+            (!event_options_dead ||
+             event_dead_skip_taps < kEventDeadSkipBudget)) {
+            if (event_options_dead) ++event_dead_skip_taps;
             step = tapStep("MIRROR_EVENT", id::kEventSkip, skip.match.tap_x,
                            skip.match.tap_y, 700,
                            event_options_dead
                                ? "skip the stalled event choice"
                                : "skip the event");
+            return true;
+        }
+
+        // A required choice disables Skip (the button stays drawn but greyed
+        // out: live 06:14 event swallowed 85 Skip taps over 3 minutes). After a
+        // bounded number of Skip tries, press the option row interiors directly
+        // - both the matched row and the next stacked row, since the bracket
+        // sprite often only matches the first row - with a longer press.
+        if (event_options_dead && skip.found && choices.found && !cards.empty() &&
+            event_dead_center_taps < kEventDeadCenterBudget) {
+            const int fw = frame.width > 0 ? frame.width : 1280;
+            const int fh = frame.height > 0 ? frame.height : 720;
+            const float sx = static_cast<float>(fw) / 1280.0f;
+            const float sy = static_cast<float>(fh) / 720.0f;
+            const int count = static_cast<int>(cards.size());
+            const int row = event_dead_center_taps % 2;
+            const int col = (event_dead_center_taps / 2) % count;
+            const AnchorMatch& card = cards[static_cast<std::size_t>(col)];
+            const int x = std::min(
+                fw - 10,
+                card.tap_x + static_cast<int>(std::lround(
+                                 kEventOptionInteriorOffset * sx)));
+            const int y = std::min(
+                fh - 10,
+                card.tap_y + static_cast<int>(std::lround(
+                                 (row * kEventRowPitch) * sy)));
+            ++event_dead_center_taps;
+            const int gesture = kEventDeadPressMs;
+            step = swipeStep("MIRROR_EVENT", x, y, x, y, 900,
+                             "press event option interior row " +
+                                 std::to_string(row + 1),
+                             gesture);
+            step.anchor = id::kEventFirstOption;
             return true;
         }
 
@@ -5353,6 +5532,7 @@ struct TaskRunner::Impl {
                 map_tapped_pending_enter = false;
                 map_pending_road = -1;
                 map_pending_boss = false;
+                map_pending_bus_click = false;
                 map_boss_tried = false;
                 map_enter_retries = 0;
                 // A connected tap is real progress: a later bus position may
@@ -5370,6 +5550,17 @@ struct TaskRunner::Impl {
             }
             map_tapped_pending_enter = false;
             map_enter_retries = 0;
+            // Upstream `enter_next_node()` fallback: tapping the bus anchor
+            // itself can open the node-confirm panel even when the offset road
+            // tap missed. Only mark the shortcut spent; never mark a road.
+            if (map_pending_bus_click) {
+                map_pending_bus_click = false;
+                map_bus_click_tried = true;
+                step = waitStep(
+                    "MIRROR_MAP_NODE", 250,
+                    "bus click did not open the node panel; trying the bus-anchored roads");
+                return true;
+            }
             // The Boss is not one of the three fixed road slots: it gets its
             // own bounded attempt and then falls back to the road slots.
             if (map_pending_boss) {
@@ -5386,6 +5577,23 @@ struct TaskRunner::Impl {
                 map_tried_roads_mask |= (1 << map_pending_road);
             }
             map_pending_road = -1;
+            // Upstream `enter_next_node()` fallback: after a road tap fails to
+            // reveal `enter_assets`, tap the bus anchor itself and probe Enter
+            // again. On the live game the offset slot can miss the node's
+            // hitbox while tapping the bus opens the node-confirm panel; try
+            // this once per road cycle so we never spin blindly on the bus.
+            if (!map_bus_click_tried && map_have_bus_pos) {
+                map_tapped_pending_enter = true;
+                map_pending_bus_click = true;
+                map_pending_road = -1;
+                map_pending_boss = false;
+                map_enter_retries = 0;
+                step = tapStep("MIRROR_MAP_NODE", "mirror_node",
+                               map_last_bus_x, map_last_bus_y,
+                               kMirrorNodeSettleMs,
+                               "tap the bus anchor after the road tap missed");
+                return true;
+            }
             step = waitStep("MIRROR_MAP_NODE", 250,
                             "road did not connect; trying the next mirror road");
             return true;
@@ -5459,6 +5667,7 @@ struct TaskRunner::Impl {
             map_tried_roads_mask = 0;
             map_nodes_scanned = false;
             map_boss_tried = false;
+            map_bus_click_tried = false;
             map_camera_edge = false;
             map_drag_stalls = 0;
             map_drag_prev_valid = false;
@@ -5467,15 +5676,16 @@ struct TaskRunner::Impl {
         map_last_bus_y = bus.match.tap_y;
         map_have_bus_pos = true;
 
-        // Camera alignment: upstream `search_road.py` drags the bus into the
-        // bottom-left anchor, but on Android's Unity ScrollRect the drag gains
-        // ~1.3x and dragging to `x = 40` threw the bus off the LEFT edge
-        // (live phone 21:16:53: `[540,263] -> [40,345]`, bus lost). Only the
-        // next column (`bus.x + 250` at 720p) actually has to be on screen, so
-        // accept a comfortable box instead: `x in [120*s, 1040*s]` and
-        // `y in [440*s, 920*s]` (`[60,520] x [220,460]` at 720p), leaving
-        // room for `up = bus.y - 200` and `down = bus.y + 225` and a wide
-        // right margin for `mid = bus.x + 250`.
+        // Camera auto-recenter: upstream `search_road.py` drags the bus down
+        // into `y in (675*s, 700*s)` (at 720p: ~337..350) so all three road
+        // slots (`bus.y - 200 / +25 / +225`) stay inside the interactive map
+        // area. Our old loose box `y in [220,460]` accepted the live bus at
+        // y=264, which put the `up` slot at y=64 under the top HUD and let the
+        // three fixed slots cycle without ever opening a node. Horizontally
+        // we keep the gentler Android box (`x in [60,520]`): dragging to the
+        // exact `x=40` target overshot the bus off the left edge at 1.3x
+        // ScrollRect gain (live phone 21:16:53), while any x in this box keeps
+        // the next column (`bus.x + 250`) on screen.
         //
         // `drag_time = 1.5` and at most `change_times = 5` attempts. At the
         // map's RIGHT scroll edge (the Boss column) the horizontal target is
@@ -5485,8 +5695,8 @@ struct TaskRunner::Impl {
         // at).
         const bool aligned = bus.match.tap_x >= static_cast<int>(120.0f * s) &&
                              bus.match.tap_x <= static_cast<int>(1040.0f * s) &&
-                             bus.match.tap_y >= static_cast<int>(440.0f * s) &&
-                             bus.match.tap_y <= static_cast<int>(920.0f * s);
+                             bus.match.tap_y >= static_cast<int>(660.0f * s) &&
+                             bus.match.tap_y <= static_cast<int>(800.0f * s);
         if (!aligned && !map_camera_edge && map_drag_prev_valid) {
             const int moved_x =
                 std::abs(bus.match.tap_x - map_drag_prev_bus_x);
@@ -5507,11 +5717,16 @@ struct TaskRunner::Impl {
             map_drag_prev_bus_x = bus.match.tap_x;
             map_drag_prev_bus_y = bus.match.tap_y;
             map_drag_prev_valid = true;
-            // Drag the bus to `(400*s, 690*s)` = `(200, 345)` at 720p: 200 px
-            // of left cushion so the ScrollRect's ~1.3x drag gain can never
-            // throw it past the left edge (from `x = 540` the swipe lands at
-            // ~98, still inside the aligned box).
-            const int target_x = static_cast<int>(std::lround(400.0 * s));
+            // Recenter vertically to upstream's `690*s` row (=345 at 720p).
+            // Keep the current x when it is already in the safe horizontal
+            // box so the drag is purely vertical; otherwise pull it toward
+            // `(400*s, 690*s) = (200, 345)` with the 200 px left cushion.
+            const bool x_aligned =
+                bus.match.tap_x >= static_cast<int>(120.0f * s) &&
+                bus.match.tap_x <= static_cast<int>(1040.0f * s);
+            const int target_x = x_aligned
+                ? bus.match.tap_x
+                : static_cast<int>(std::lround(400.0 * s));
             const int target_y = static_cast<int>(std::lround(690.0 * s));
             step = swipeStep("MIRROR_MAP_CAMERA", bus.match.tap_x,
                              bus.match.tap_y, target_x, target_y, 500,
@@ -5582,7 +5797,10 @@ struct TaskRunner::Impl {
         // the wait does not refresh the stall clock, so a truly wedged map page
         // still reaches the watchdog.
         map_tried_roads_mask = 0;
-        // A full road cycle failed: give a detected Boss another attempt too.
+        // A full road cycle failed: re-arm the bus-click shortcut (upstream
+        // `enter_next_node()` retries the bus after each failed road) and give
+        // a detected Boss another attempt too.
+        map_bus_click_tried = false;
         map_boss_tried = false;
         step = waitStep("MIRROR_MAP_NODE", 600,
                         "no mirror road connected; re-scanning the map");
@@ -6266,6 +6484,8 @@ struct TaskRunner::Impl {
         map_camera_edge = false;
         map_pending_boss = false;
         map_boss_tried = false;
+        map_pending_bus_click = false;
+        map_bus_click_tried = false;
     }
 
     /// Fresh Mirror Dungeon run: the team / starlight / initial-gift latches all

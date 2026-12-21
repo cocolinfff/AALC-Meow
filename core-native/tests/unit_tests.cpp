@@ -2192,7 +2192,10 @@ void testDailyExpNeverForfeitsInCombat() {
         // Active combat: several frames with both give-up sprites visible.
         {combat, {}, "key", "", 44},
         {combat, {}, "key", "", 66},
-        {combat, {}, "key", "", 44},
+        // Third hotkey frame: P+Enter did not start the battle animation, so
+        // the upstream `mouse_click_rate` fallback taps the win-rate emblem
+        // instead of spamming P again (live 12-21 00:40 wooden-doll subtitle).
+        {combat, {}, "tap", "battle/win_rate_assets", 0},
         // Battle over: finish confirm (the give-up sprites are STILL there).
         {finish, {}, "tap", "battle/battle_finish_confirm_assets", 0},
         {rewards, {}, "tap", "battle/clear_rewards_EXP_3_assets", 0},
@@ -2221,10 +2224,10 @@ void testDailyExpNeverForfeitsInCombat() {
     CHECK(!tappedAny(bridge, 599, 399));  // battle/normal_give_up_assets
     CHECK(!tappedAny(bridge, 599, 427));  // battle/give_up_assets
     CHECK(!tappedAny(bridge, 1235, 41));  // battle/setting_assets (the other route)
-    CHECK_EQ(bridge.keys.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(bridge.keys.size(), static_cast<std::size_t>(2));
     CHECK_EQ(bridge.keys[0], 44);
     CHECK_EQ(bridge.keys[1], 66);
-    CHECK_EQ(bridge.keys[2], 44);
+    CHECK(tappedAny(bridge, 300, 200));
     CHECK(!runner.running());
 }
 
@@ -4423,14 +4426,26 @@ void testMirrorMapThreeRoadGeometryAndRetry() {
     CHECK_EQ(decision.y, 570);
     CHECK(!tappedAny(bridge, 160, 223));
 
-    // The down road does not connect: `enter_assets` never appears. After two
-    // waits the picker moves to the MID road (310, 370), never repeating down.
+    // The down road does not connect: `enter_assets` never appears. On the
+    // failure tick the upstream `enter_next_node()` fallback taps the bus
+    // anchor itself (60,345) once before moving to the MID road (310, 370).
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
+    CHECK_EQ(decision.action, std::string("wait"));
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{map, nodes, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("mirror_node"));
+    CHECK_EQ(decision.x, 60);
+    CHECK_EQ(decision.y, 345);
+    // The bus fallback also fails to reveal Enter (one wait + failure tick).
     decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
     CHECK_EQ(decision.action, std::string("wait"));
     decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "", "", 0});
     CHECK_EQ(decision.action, std::string("wait"));
+    // Now the picker moves to the untried MID road (310, 370), never repeating
+    // the failed DOWN road.
     decision = feedScreen(
         script, runner, now_ms, frame, ScriptStep{map, nodes, "tap", "", 0});
     CHECK_EQ(decision.anchor, std::string("mirror_node"));
@@ -5272,10 +5287,12 @@ void testMirrorEventFirstOptionStuckCyclesDownward() {
                           ScriptStep{proceed_page, {}, "tap", "", 0});
     CHECK_EQ(decision.anchor, std::string("event/proceed_assets"));
     CHECK(tappedAny(bridge, 1133, 647));
-    // Total taps on the live-phone coordinate never exceeded two.
+    // Total picks on card #1 never exceeded two. The option row is tapped at
+    // its interior centre (bracket x 697 + 230 at 720p), never the bracket edge.
     int first_option_taps = 0;
     for (const auto& tap : bridge.taps) {
-        if (tap.x == 697 && tap.y == 196) ++first_option_taps;
+        if (tap.x == 927 && tap.y == 196) ++first_option_taps;
+        CHECK(tap.x != 697);
     }
     CHECK_EQ(first_option_taps, 2);
 
@@ -5285,7 +5302,7 @@ void testMirrorEventFirstOptionStuckCyclesDownward() {
         ++totals[{tap.x, tap.y}];
     }
     for (const auto& entry : totals) {
-        if (entry.first.first == 697) CHECK(entry.second <= 2);
+        if (entry.first.first == 927) CHECK(entry.second <= 2);
     }
 
     // The exact live-phone loop: hold the same stuck panel for 20 frames. There
@@ -5299,9 +5316,9 @@ void testMirrorEventFirstOptionStuckCyclesDownward() {
         now_ms += 2000;
         runner.step(frame);
     }
-    const std::pair<int, int> card1{697, 196};
-    const std::pair<int, int> card2{697, 241};
-    const std::pair<int, int> card3{697, 286};
+    const std::pair<int, int> card1{927, 196};
+    const std::pair<int, int> card2{927, 241};
+    const std::pair<int, int> card3{927, 286};
     std::map<std::pair<int, int>, int> final_totals;
     for (const auto& tap : bridge.taps) {
         ++final_totals[{tap.x, tap.y}];
@@ -5400,6 +5417,84 @@ void testCombatTouchFallbackAndMirrorReset() {
         CHECK_EQ(decision.key_code, 44);
         CHECK_EQ(bridge.keys.size(), std::size_t{2});
         if (bridge.keys.size() == 2) CHECK_EQ(bridge.keys[1], 44);
+    }
+}
+
+/// Regression (live 12-21 09:03-09:12): `base/leave_up_assets` is a white
+/// triangle that false-matched the battle unit-info carousel pager arrow and
+/// looped forever in the old unconditional `pre_combat` ladder. It must never
+/// be tapped during active combat; only the result-screen context may use it,
+/// and `battle/view_status_assets` must dismiss the unit-status panel.
+void testCombatLeaveUpGatedToResultScreenAndViewStatusDismissed() {
+    AnchorEngine engine(std::string("C:/aalc-test-root"));
+    CHECK(engine.parseManifest(kBothKindsManifest, nullptr));
+
+    ScriptedAnchors script;
+    aalc::test::MockDeviceBridge bridge;
+    aalc::test::RecordingSink sink;
+    aalc::TaskRunner runner(engine, bridge, &sink);
+    runner.setAnchorSource(&script);
+    int64_t now_ms = 0;
+    runner.setClock([&now_ms] { return now_ms; });
+    aalc::TaskConfig config;
+    CHECK(runner.start("mirror_dungeon", config));
+    std::vector<uint8_t> rgba;
+    const FrameView frame = makeFlatFrame(rgba);
+
+    // Active combat screen whose carousel arrow falsely matches leave_up.
+    const ScriptedAnchors::Screen carousel = {
+        {"battle/win_rate_assets", {1004, 546, 0.93f}},
+        {"base/leave_up_assets", {1232, 359, 0.93f}},
+    };
+    aalc::TaskStep decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{carousel, {}, "key", "", 0});
+    CHECK_EQ(decision.action, std::string("key"));
+    CHECK_EQ(decision.key_code, 44);  // P, not the leave_up triangle
+    CHECK(!tappedAny(bridge, 1232, 359));
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{carousel, {}, "key", "", 0});
+    CHECK_EQ(decision.action, std::string("key"));
+    CHECK_EQ(decision.key_code, 66);  // Enter
+    CHECK(!tappedAny(bridge, 1232, 359));
+    // Third hotkey frame -> touch fallback on the win-rate emblem, still no
+    // leave_up tap.
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{carousel, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("battle/win_rate_assets"));
+    CHECK(!tappedAny(bridge, 1232, 359));
+
+    // Result screen: leave_up IS legal once the finish plate is visible.
+    const ScriptedAnchors::Screen result = {
+        {"battle/battle_finish_confirm_assets", {1059, 558, 0.93f}},
+        {"base/leave_up_assets", {634, 244, 0.93f}},
+    };
+    decision = feedScreen(
+        script, runner, now_ms, frame, ScriptStep{result, {}, "tap", "", 0});
+    CHECK_EQ(decision.anchor, std::string("base/leave_up_assets"));
+    CHECK(tappedAny(bridge, 634, 244));
+    runner.stop();
+
+    // `battle/view_status_assets` closes the unit-status carousel by clicking
+    // the upstream offset (+100*s, -500*s) = (+50, -250) at 720p.
+    {
+        ScriptedAnchors panel_script;
+        aalc::test::MockDeviceBridge panel_bridge;
+        aalc::test::RecordingSink panel_sink;
+        aalc::TaskRunner panel_runner(engine, panel_bridge, &panel_sink);
+        panel_runner.setAnchorSource(&panel_script);
+        int64_t panel_ms = 0;
+        panel_runner.setClock([&panel_ms] { return panel_ms; });
+        CHECK(panel_runner.start("mirror_dungeon", config));
+        const ScriptedAnchors::Screen panel = {
+            {"battle/view_status_assets", {680, 594, 0.93f}},
+        };
+        decision = feedScreen(
+            panel_script, panel_runner, panel_ms, frame,
+            ScriptStep{panel, {}, "tap", "", 0});
+        CHECK_EQ(decision.anchor, std::string("battle/view_status_assets"));
+        CHECK(tappedAny(panel_bridge, 730, 344));
+        CHECK(!tappedAny(panel_bridge, 680, 594));
+        panel_runner.stop();
     }
 }
 
@@ -6379,6 +6474,8 @@ int main() {
          testMirrorEventFirstOptionStuckCyclesDownward},
         {"combat_touch_fallback_and_mirror_reset",
          testCombatTouchFallbackAndMirrorReset},
+        {"combat_leave_up_gated_to_result_and_view_status",
+         testCombatLeaveUpGatedToResultScreenAndViewStatusDismissed},
         {"teams_36_to_40_offset_and_stall_launch",
          testTeams36To40OffsetAndStallLaunch},
         {"anti_spin_guard_and_maintenance", testAntiSpinGuardAndMaintenanceWait},

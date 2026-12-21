@@ -373,6 +373,7 @@ private fun AalcWorkspace(
                         onUpdateConfig = onUpdateConfig,
                         onReloadThemePacks = onReloadThemePacks,
                         onPushUpdateToDaemon = onPushUpdateToDaemon,
+                        configToJson = configToJson,
                     )
                 }
             }

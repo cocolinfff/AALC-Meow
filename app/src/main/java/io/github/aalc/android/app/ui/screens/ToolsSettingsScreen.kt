@@ -42,11 +42,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -55,12 +57,18 @@ import androidx.compose.ui.unit.sp
 import io.github.aalc.android.app.DaemonClient
 import io.github.aalc.android.app.DebugUiState
 import io.github.aalc.android.app.LogEntry
+import io.github.aalc.android.app.data.AppLogStore
 import io.github.aalc.android.app.data.AssetUpdater
+import io.github.aalc.android.app.data.FeedbackExporter
+import io.github.aalc.android.app.data.FeedbackShare
 import io.github.aalc.android.app.data.HotUpdateState
 import io.github.aalc.android.app.model.AalcConfig
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import io.github.aalc.android.app.ui.components.IntStepperRow
 import io.github.aalc.android.app.ui.components.SectionCard
 import io.github.aalc.android.app.ui.components.SettingSwitchRow
@@ -76,12 +84,20 @@ fun ToolsSettingsScreen(
     onUpdateConfig: ((AalcConfig) -> AalcConfig) -> Unit,
     onReloadThemePacks: () -> Unit,
     onPushUpdateToDaemon: suspend (java.io.File, String, Boolean) -> Boolean,
+    configToJson: (AalcConfig) -> String,
     modifier: Modifier = Modifier,
 ) {
     var tapX by remember { mutableStateOf("640") }
     var tapY by remember { mutableStateOf("360") }
     var logFilter by remember { mutableStateOf("ALL") }
+    var feedbackDescription by rememberSaveable { mutableStateOf("") }
+    var feedbackBusy by remember { mutableStateOf(false) }
+    var feedbackMessage by remember { mutableStateOf<String?>(null) }
+    var feedbackSuccess by remember { mutableStateOf(false) }
+    var feedbackZip by remember { mutableStateOf<File?>(null) }
     val updaterScope = rememberCoroutineScope()
+    val feedbackScope = rememberCoroutineScope()
+    val context = LocalContext.current
     val localAssetInfo by assetUpdater.localInfo.collectAsState()
     val hotUpdateState by assetUpdater.updateState.collectAsState()
     val colors = AalcTheme.colors
@@ -620,6 +636,107 @@ fun ToolsSettingsScreen(
                         }
                     }
                 }
+
+                Text(
+                    text = "持久化日志目录：${AppLogStore.logDirPath(context)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.mutedText,
+                )
+            }
+        }
+
+        // 4. Manual feedback: description + nearby persistent logs packaged into a zip
+        item {
+            SectionCard(
+                title = "问题反馈与日志打包",
+                subtitle = "自动收集点击前 ${FeedbackExporter.WINDOW_BEFORE_MS / 60_000} 分钟内的持久化日志，与问题描述、当前配置一起打包为 ZIP",
+                icon = Icons.Rounded.BugReport,
+            ) {
+                OutlinedTextField(
+                    value = feedbackDescription,
+                    onValueChange = { feedbackDescription = it },
+                    label = { Text("问题描述") },
+                    placeholder = { Text("例如：镜牢第 3 层商店点击后卡住，可补充复现步骤…") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            if (feedbackBusy) return@Button
+                            val descriptionSnapshot = feedbackDescription.trim()
+                            val stateSnapshot = state
+                            val configJsonSnapshot = runCatching { configToJson(config) }.getOrDefault("{}")
+                            feedbackBusy = true
+                            feedbackMessage = null
+                            feedbackSuccess = false
+                            feedbackScope.launch {
+                                val result = runCatching {
+                                    FeedbackExporter.create(
+                                        context = context.applicationContext,
+                                        description = descriptionSnapshot,
+                                        state = stateSnapshot,
+                                        configJson = configJsonSnapshot,
+                                    )
+                                }
+                                feedbackBusy = false
+                                result.onSuccess { artifact ->
+                                    feedbackZip = artifact.zipFile
+                                    feedbackSuccess = true
+                                    val sizeKb = (artifact.zipFile.length() + 1023L) / 1024L
+                                    val shared = FeedbackShare.share(context, artifact.zipFile)
+                                    feedbackMessage = buildString {
+                                        append("已生成：${artifact.zipFile.absolutePath}")
+                                        append("（${artifact.logLineCount} 行日志，${sizeKb} KB）")
+                                        append(if (shared) "，已打开分享面板" else "，请点击下方按钮手动分享")
+                                    }
+                                }.onFailure { err ->
+                                    feedbackZip = null
+                                    feedbackSuccess = false
+                                    feedbackMessage = "生成失败：${err.message ?: err.javaClass.simpleName}"
+                                }
+                            }
+                        },
+                        enabled = !feedbackBusy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (feedbackBusy) "正在打包…" else "生成并分享反馈包", maxLines = 1)
+                    }
+                    if (feedbackZip != null) {
+                        OutlinedButton(
+                            onClick = {
+                                feedbackZip?.let { zip ->
+                                    val shared = FeedbackShare.share(context, zip)
+                                    feedbackMessage = if (shared) {
+                                        "已打开分享面板：${zip.absolutePath}"
+                                    } else {
+                                        "无法打开分享面板，请手动获取文件：${zip.absolutePath}"
+                                    }
+                                    feedbackSuccess = shared
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("再次分享 ZIP", maxLines = 1)
+                        }
+                    }
+                }
+                feedbackMessage?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (feedbackSuccess) colors.success else colors.danger,
+                    )
+                }
+                Text(
+                    text = "日志目录：${AppLogStore.logDirPath(context)}\n反馈 ZIP 会保存在应用外部目录 files/feedback 下，最多保留最近 20 份",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.mutedText,
+                )
             }
         }
 
